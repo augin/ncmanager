@@ -84,7 +84,7 @@ sudo systemctl restart ncmanager
 - Пиры: `/var/lib/ncmanager/data/peers.json`
 - DNS-маршруты: `/var/lib/ncmanager/data/dns-routes.json`
 - Конфигурация WG: `/etc/wireguard/wg0.conf`
-- Логи: `/var/log/ncmanager/` (`ncmanager.log`, `peer-vpn-*.log`, `components-apply.log`, `dns-apply.log`, `amnezia-install.log`)
+- Логи: `/var/log/ncmanager/` (`ncmanager.log`, `peer-vpn-*.log`, `components-apply.log`, `dns-apply.log`, `amnezia-install.log`, `entware-apply.log`)
 
 
 ## Первый запуск
@@ -96,6 +96,7 @@ sudo systemctl restart ncmanager
 5. Нажмите «Настроить компоненты» — установятся wireguard и dns-tls (одна перезагрузка).
 6. Нажмите «Настроить VPN» — импорт конфигурации через RCI.
 7. Нажмите «Настроить DNS» — пропишутся DoT-серверы.
+8. Нажмите «Установить Entware» — Entware развернётся во внутренней памяти роутера, а его пароль (SSH `root`) станет равен паролю роутера.
 
 ## Настройка роутера Keenetic
 
@@ -111,6 +112,7 @@ sudo systemctl restart ncmanager
 | **Настроить компоненты** | Устанавливает компоненты `wireguard` и `dns-tls` через RCI. Пакетная установка — роутер перезагружается один раз. |
 | **Настроить VPN** | Импортирует .conf на роутер, настраивает peer (endpoint, allowed-ips, keepalive), активирует интерфейс. |
 | **Настроить DNS** | Прописывает DoT-серверы: Quad9 (9.9.9.9), Cloudflare (1.1.1.1), Яндекс (77.88.8.8 с доменами ru, su, рф). |
+| **Установить Entware** | Разворачивает Entware во внутренней памяти роутера: `opkg disk storage:/ <url>` (URL установщика подбирается по архитектуре из `show/version`), ход установки транслируется из системного лога роутера, затем пароль Entware (SSH `root`, порт 222) меняется на пароль роутера — сначала CLI-командой `exec sh` через `/webcli/parse`, запасной путь — SSH, результат подтверждается входом с новым паролем. Кнопка активна, только если компонент OPKG установлен и Entware ещё не установлен. |
 | **Настроить DNS-маршрутизацию** | Создаёт списки доменных имён и правила маршрутизации на роутере. |
 | **Скачать бэкап** | Создаёт ZIP-архив с настройками, пирами, ключами, конфигами WireGuard и AmneziaWG. |
 | **Восстановить из файла** | Восстанавливает состояние из ZIP-бэкапа: настройки, пиры, конфиги интерфейсов, автозапуск. |
@@ -124,6 +126,22 @@ ncmanager использует следующие RCI-команды, прове
 {"components":{"install":[{"component":"wireguard"},{"component":"dns-tls"}]}}
 {"components":{"commit":{}}}
 ```
+
+**Установка Entware (внутренняя память):**
+```json
+{"opkg":{"disk":"storage:/","url":"https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz"}}
+```
+`url` — установщик под архитектуру роутера (`aarch64`/`mips`/`mipsel` берётся из `show/version`); ход установки читается из `/ci/log`.
+
+**Смена пароля Entware (CLI-команда `exec`):**
+```
+Синтаксис CLI:  exec {path} [{arg1} [{arg2} … [{arg8}]]]
+RCI напрямую:   POST /rci/  {"exec":{"path":"sh","arg1":"-c","arg2":"<скрипт>"}}
+Веб-CLI:        POST /webcli/parse   ← текстовая форма, например exec sh -c '<скрипт>'
+```
+RCI-вариант отправляется первым (аргументы уходят строками JSON — кавычек нет вообще). Формат `/webcli/parse` документируют негласно, поэтому ncmanager пробует несколько транспортов (text/plain, JSON `command`/`cmd`, form, GET) и форм обёртки команды, а рабочую пару определяет по результату (вывод `echo` в ответе); ответ с паролем в лог не пишется. Запасной путь — SSH на 222-й порт.
+
+Сам скрипт учитывает окружение Entware на Keenetic: пароль лежит в **`/opt/etc/passwd`** (NDMS-шный `/etc/passwd` доступен только на чтение, у root там `*`), инструменты — в `/opt`, которого нет в `PATH`, поэтому все пути абсолютные: сначала `/opt/bin/passwd`, затем `busybox cryptpw` + перезапись `/opt/etc/passwd`. После смены хэш **перепроверяется на роутере** (`verified=yes/changed`), плюс результат может подтвердиться входом по SSH с новым паролем — это важно, когда SSH недоступен снаружи (KeenDNS отдаёт только HTTP).
 
 **DoT-серверы:**
 ```json
@@ -212,6 +230,9 @@ sudo wg-quick down wg0
 | POST | `/api/peers/keenetic-components/{id}` | Установить компоненты роутера |
 | POST | `/api/components/apply` | Установить компоненты (альтернативный endpoint) |
 | GET | `/api/components/apply/status` | Статус установки компонентов |
+| GET | `/api/peers/keenetic-entware-status/{id}` | Состояние Entware: поддерживает ли роутер установку и не установлен ли уже |
+| POST | `/api/entware/apply` | Установить Entware во внутреннюю память и сменить его пароль на пароль роутера |
+| GET | `/api/entware/apply/status` | Статус и лог установки Entware |
 | GET | `/api/dns/routes` | Список DNS-маршрутов |
 | POST | `/api/dns/routes/create` | Добавить DNS-маршрут |
 | POST | `/api/dns/routes/update` | Обновить DNS-маршрут |
