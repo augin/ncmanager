@@ -108,56 +108,55 @@ func jsonParse(body []byte) any {
 	return v
 }
 
-// entwareInstalled определяет, развёрнут ли Entware на роутере.
-//
-// Признаки (роутер отдаёт их по-разному в разных версиях KeeneticOS):
-//   - show/opkg: явные флаги installed/ready или status/state «installed»;
-//   - конфигурация opkg: заданный диск И скрипт инициализации, отличный от
-//     значения по умолчанию — initrc выставляет установщик в конце
-//     развёртывания (/opt/etc/init.d/rc.unslung).
-func entwareInstalled(showBody, cfgBody []byte) bool {
-	if v := jsonParse(showBody); v != nil {
-		if val, ok := jsonFindDeep(v, "installed"); ok {
-			if b, isBool := val.(bool); isBool && b {
-				return true
-			}
-		}
-		for _, key := range []string{"status", "state"} {
-			if val, ok := jsonFindDeep(v, key); ok {
-				if s, isStr := val.(string); isStr {
-					switch strings.ToLower(s) {
-					case "installed", "ready", "ok", "enabled":
-						return true
-					}
-				}
-			}
+// cfgField достаёт строковое поле конфигурации opkg. В разных прошивках
+// значение либо строка ({"disk":"storage:/"}), либо объект ({"disk":{"disk":
+// "storage:/"}} или {"initrc":{"path":"…"}}) — для объекта берётся подполе
+// sub, затем любое строковое значение.
+func cfgField(v any, key, sub string) string {
+	node, ok := jsonFindDeep(v, key)
+	if !ok {
+		return ""
+	}
+	if s, isStr := node.(string); isStr {
+		return strings.TrimSpace(s)
+	}
+	m, isMap := node.(map[string]any)
+	if !isMap {
+		return ""
+	}
+	for _, k := range []string{key, sub} {
+		if s, isStr := m[k].(string); isStr && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
 		}
 	}
+	for _, val := range m {
+		if s, isStr := val.(string); isStr && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
 
+// entwareInstalled определяет, развёрнут ли Entware по конфигурации роутера:
+// заданный диск И скрипт инициализации, отличный от значения по умолчанию —
+// initrc выставляет установщик в конце развёртывания (/opt/etc/init.d/rc.unslung).
+//
+// Запрос show/opkg не используется: на части прошивок такого пути нет —
+// роутер отвечает404 и пишет в журнал `not found: "opkg"`. Дополняет эту
+// проверку файловая entwarePresentOnDisk: конфиг может остаться без initrc.
+func entwareInstalled(cfgBody []byte) bool {
 	cfg := jsonParse(cfgBody)
 	if cfg == nil {
 		return false
 	}
-	disk, ok := jsonFindDeep(cfg, "disk")
-	if !ok {
+	disk := cfgField(cfg, "disk", "disk")
+	if disk == "" {
 		return false
 	}
-	diskStr, isStr := disk.(string)
-	if !isStr || strings.TrimSpace(diskStr) == "" {
-		return false
-	}
-	initrc, ok := jsonFindDeep(cfg, "initrc")
-	if !ok {
-		return false
-	}
-	initrcStr, isStr := initrc.(string)
-	if !isStr {
-		return false
-	}
-	initrcStr = strings.TrimSpace(initrcStr)
+	initrc := cfgField(cfg, "initrc", "path")
 	// «/opt/etc/initrc» — значение до установки, его роутер сообщает, когда
 	// система пакетов ещё не развёрнута.
-	return initrcStr != "" && initrcStr != "/opt/etc/initrc"
+	return initrc != "" && initrc != "/opt/etc/initrc"
 }
 
 // keeneticRciGet выполняет GET к узлу /rci/<path> (конфигурация или show).
@@ -200,40 +199,60 @@ func keeneticGetText(httpClient *http.Client, baseURL, path string) (string, err
 	return string(data), nil
 }
 
-// entwareInstallerForArch подбирает URL установщика Entware по архитектуре
-// роутера (поле arch в show/version): справочник CLI приводит именно такой
-// пример — opkg disk storage:/ https://bin.entware.net/…/aarch64-installer.tar.gz.
-func entwareInstallerForArch(arch string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(arch)) {
-	case "aarch64", "arm64":
-		return "https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz", nil
-	case "mips":
-		return "https://bin.entware.net/mipssf-k3.4/installer/mips-installer.tar.gz", nil
-	case "mipsel", "":
-		// Большинство роутеров Keenetic — mipsel; пустое поле означает
-		// старую прошивку без arch, берём mipsel как самый распространённый.
-		return "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz", nil
-	default:
-		return "", fmt.Errorf("неизвестная архитектура роутера %q", strings.TrimSpace(arch))
+// Установщики Entware по семействам (документация Keenetic).
+const (
+	entwareInstallerAarch64 = "https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz"
+	entwareInstallerMipsel  = "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz"
+	entwareInstallerMips    = "https://bin.entware.net/mipssf-k3.4/installer/mips-installer.tar.gz"
+)
+
+// bigEndianModels — модели с big-endian mips из документации Keenetic
+// (Ultra SE, Giga SE, DSL, Duo, Hopper DSL): им нужен mipssf. Остальным
+// не-ARM моделям (включая Giga KN-1011, чей arch отдаёт просто "mips")
+// ставится mipsel.
+func bigEndianModels(hwID string) bool {
+	switch strings.ToUpper(strings.TrimSpace(hwID)) {
+	case "KN-2410", "KN-2510", "KN-2010", "KN-2110", "KN-3610":
+		return true
 	}
+	return false
 }
 
-// entwareArch читает архитектуру роутера.
-func entwareArch(httpClient *http.Client, baseURL string) (string, error) {
+// entwareInstallerForArch подбирает URL установщика Entware.
+//
+// Правило: всё, что не ARM, — mipsel (поле arch у Keenetic не различает
+// конец байт: KN-1011 отдаёт "mips", а установщик у неё mipsel — проверено
+// на живом роутере, mipssf даёт «Exec format error»). ARM (aarch64) — свой
+// установщик; исключение — big-endian модели из документации.
+func entwareInstallerForArch(arch, hwID string) string {
+	a := strings.ToLower(strings.TrimSpace(arch))
+	// "arm64"/"armv7" и "aarch64" — всё ARM.
+	if strings.HasPrefix(a, "arm") || strings.HasPrefix(a, "aarch") {
+		return entwareInstallerAarch64
+	}
+	if bigEndianModels(hwID) {
+		return entwareInstallerMips
+	}
+	return entwareInstallerMipsel
+}
+
+// entwareVersionInfo читает архитектуру и модель роутера из show/version.
+func entwareVersionInfo(httpClient *http.Client, baseURL string) (arch, hwID string, err error) {
 	body, status, err := keeneticRciGet(httpClient, baseURL, "show/version")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if status != http.StatusOK {
-		return "", fmt.Errorf("show/version HTTP %d", status)
+		return "", "", fmt.Errorf("show/version HTTP %d", status)
 	}
 	var resp struct {
 		Arch string `json:"arch"`
+		HwID string `json:"hw_id"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimSpace(resp.Arch), nil
+	return strings.TrimSpace(resp.Arch), strings.TrimSpace(resp.HwID), nil
 }
 
 // entwareRouterLogLine — строка системного лога роутера, относящаяся к
@@ -249,14 +268,57 @@ func entwareRouterLogFailed(line string) bool {
 	if strings.Contains(line, "Critical error") || strings.Contains(line, "Выход из установки") {
 		return true
 	}
+	// Процесс установщика не смог запуститься — например, «Exec format
+	// error» после установки установщика не того конца байт.
+	if strings.Contains(line, "failed to start") {
+		return true
+	}
 	return strings.Contains(line, "exit code") && !strings.Contains(line, "exit code 0")
 }
 
-// entwareFetchState читает текущее состояние Entware с роутера.
-func entwareFetchState(httpClient *http.Client, baseURL string) (showBody, cfgBody []byte) {
-	showBody, _, _ = keeneticRciGet(httpClient, baseURL, "show/opkg")
-	cfgBody, _, _ = keeneticRciGet(httpClient, baseURL, "opkg")
-	return showBody, cfgBody
+// resetDiskEntware сбрасывает disk (CLI «no opkg disk»), если предыдущая
+// попытка установки оставила его заданным: без сброса повторный set может не
+// триггернуть установщик. Результат читается обратно — молчаливый no-op не
+// должен выглядеть как успех.
+func resetDiskEntware(httpClient *http.Client, baseURL string) {
+	entwareAppendLog("↩ предыдущая попытка: сбрасываем disk (no opkg disk)...\n")
+	body, status, err := rciPostTo(httpClient, baseURL, "", map[string]any{
+		"opkg": map[string]any{"disk": map[string]any{"no": true}},
+	})
+	if err != nil {
+		entwareAppendLog(fmt.Sprintf("   ↳ сброс не выполнен: %v\n", err))
+		return
+	}
+	if rciHasError(body) {
+		entwareAppendLog(fmt.Sprintf("   ↳ сброс отклонён (HTTP %d): %s\n", status, strings.TrimSpace(string(body))))
+		return
+	}
+	time.Sleep(2 * time.Second)
+	cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
+	if stateErr != nil {
+		entwareAppendLog("   ↳ после сброса состояние не прочиталось\n")
+		return
+	}
+	if left := cfgField(jsonParse(cfgBody), "disk", "disk"); left != "" {
+		entwareAppendLog("   ↳ disk остался: " + left + "\n")
+		return
+	}
+	entwareAppendLog("   ↳ disk сброшен\n")
+}
+
+// entwareFetchState читает конфигурацию Entware с роутера (узел opkg).
+//
+// show/opkg не спрашиваем: на части прошивок такого пути нет — роутер
+// отвечает404 и пишет в журнал `not found: "opkg"`, а запрос идёт каждые
+// 10 секунд во время установки. Ошибка возвращается наружу: сбой чтения
+// нельзя трактовать как «не установлен» — иначе кнопка установки
+// включится на уже настроенном роутере.
+func entwareFetchState(httpClient *http.Client, baseURL string) (cfgBody []byte, err error) {
+	body, _, err := keeneticRciGet(httpClient, baseURL, "opkg")
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // routerSSHHost приводит домен роутера к имени хоста для SSH: схема и
@@ -277,6 +339,37 @@ func routerSSHHost(domain string) string {
 // getPeerEntwareStatus отдаёт состояние Entware для кнопки «Установить
 // Entware»: supported — роутер поддерживает установку (компонент OPKG
 // установлен), installed — Entware уже развёрнут.
+// entwareStatusTimeout — потолок времени ответа статуса. Проверка ходит на
+// роутер (авторизация + компоненты + состояние), а путь через KeenDNS
+// плавается: один IP релея мёртв, другой то живой. Браузер ждёт не больше
+// 180с, поэтому ответ обязан прийти раньше — с запасом на повторы.
+const entwareStatusTimeout = 150 * time.Second
+
+// Повторы проверки: релейный путь часто отдаёт транзиентные сбои (dial i/o
+// timeout, TLS handshake timeout, неполный ответ), и одна попытка при// здоровом роутере выглядит как «недоступен».
+const (
+	probeAttempts = 3
+	probeDelay    = 3 * time.Second
+)
+
+// probeRetryable — ошибка, при которой имеет смысл повтор: роутер молчит
+// или ответ пришёл неполным. Постоянные причины (нет данных роутера,
+// нет компонента OPKG) не повторяем.
+func probeRetryable(msg string) bool {
+	for _, m := range []string{
+		"роутер недоступен",
+		"не удалось получить компоненты",
+		"не удалось прочитать состояние",
+		"роутер не ответил",
+		"не удалось проверить",
+	} {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) getPeerEntwareStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -305,31 +398,71 @@ func (s *Server) getPeerEntwareStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpClient, baseURL, err := keeneticSetupClient(peer.RouterDomain, peer.RouterLogin, peer.RouterPassword)
+	// Работа в фоне: если роутер недоступен, полная проверка может идти
+	// до 150с (таймауты авторизации), а браузер отвалится раньше.
+	done := make(chan entwareState, 1)
+	go func() { done <- probeEntwareState(peer) }()
+
+	select {
+	case st := <-done:
+		writeEntwareState(w, st)
+	case <-time.After(entwareStatusTimeout):
+		writeEntwareState(w, entwareState{
+			Message: fmt.Sprintf("роутер не ответил за %d сек — проверьте доступность (путь через KeenDNS сейчас медленный или заблокирован)",
+				int(entwareStatusTimeout.Seconds())),
+		})
+	}
+}
+
+// probeEntwareState — сама проверка поддержки и состояния Entware.
+func probeEntwareState(peer *Peer) entwareState {
+	var st entwareState
+	for attempt := 1; attempt <= probeAttempts; attempt++ {
+		if attempt > 1 {
+			time.Sleep(probeDelay)
+		}
+		st = probeEntwareStateOnce(peer)
+		if !probeRetryable(st.Message) {
+			return st
+		}
+	}
+	return st
+}
+
+func probeEntwareStateOnce(peer *Peer) entwareState {
+	// Сессия переиспользуется между проверками: без этого каждая проверка
+	// делала свежий логин и кнопки висели на медленном пути (см. routerSession).
+	httpClient, baseURL, err := routerSession(peer)
 	if err != nil {
-		writeEntwareState(w, entwareState{Message: "роутер недоступен: " + err.Error()})
-		return
+		return entwareState{Message: "роутер недоступен: " + err.Error()}
 	}
 
 	components, err := keeneticGetComponents(httpClient, baseURL)
 	if err != nil {
-		writeEntwareState(w, entwareState{Message: "не удалось получить компоненты: " + err.Error()})
-		return
+		return entwareState{Message: "не удалось получить компоненты: " + err.Error()}
 	}
 	opkg, found := findComponent(components, "opkg")
 	if !found || !opkg.Installed {
-		writeEntwareState(w, entwareState{Message: "роутер не поддерживает установку: компонент OPKG не установлен"})
-		return
+		return entwareState{Message: "роутер не поддерживает установку: компонент OPKG не установлен"}
 	}
 
-	showBody, cfgBody := entwareFetchState(httpClient, baseURL)
-	st := entwareState{Supported: true, Installed: entwareInstalled(showBody, cfgBody)}
+	cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
+	if stateErr != nil {
+		return entwareState{Message: "не удалось прочитать состояние Entware: " + stateErr.Error()}
+	}
+	installed := entwareInstalled(cfgBody)
+	if !installed && entwarePresentOnDisk(httpClient, baseURL) {
+		// Конфиг может не содержать initrc — на живом роутере после
+		// установки там оставался только disk, хотя система пакетов на месте.
+		installed = true
+	}
+	st := entwareState{Supported: true, Installed: installed}
 	if st.Installed {
 		st.Message = "Entware уже установлен"
 	} else {
 		st.Message = "установка доступна"
 	}
-	writeEntwareState(w, st)
+	return st
 }
 
 // applyEntware запускает установку Entware во внутреннюю память роутера.
@@ -397,6 +530,49 @@ func (s *Server) getEntwareApplyStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // entwareRunInstall выполняет установку Entware и смену пароля SSH.
+// entwarePresentOnDisk — прямая проверка файлов Entware в /opt. Нужна,
+// потому что конфиг может не содержать initrc: на живом роутере после
+// установки там оставался только disk, хотя система пакетов на месте.
+// Проверка идёт через /bin/sh (шелл NDMS) — не зависит от работоспособности
+// /opt/bin/sh, который может быть сломан.
+func entwarePresentOnDisk(httpClient *http.Client, baseURL string) bool {
+	script := `[ -x /opt/etc/init.d/rc.unslung ] && [ -x /opt/bin/busybox ] && echo ENTWARE_PRESENT`
+	out, ran := entwareExecRCI(httpClient, baseURL, "/bin/sh", script)
+	return ran && strings.Contains(out, "ENTWARE_PRESENT")
+}
+
+// entwareRouterLogDone — установщик дошёл до последнего шага. Формат локален
+// («[5/5] Установка системы пакетов "Entware" завершена!»), поэтому// опираемся на номер шага.
+func entwareRouterLogDone(line string) bool {
+	return strings.Contains(line, "[5/5]") && strings.Contains(line, "Entware")
+}
+
+// entwareLogLineTime разбирает дату системного лога роутера
+// («[I] Dec  1 01:32:42 ndm: …»). false — строка не разобрана: это может
+// быть фрагмент со сдвинутого кольцевого буфера журнала, и решения
+// (ошибка/завершение) на таких строках принимать нельзя.
+func entwareLogLineTime(line string) (time.Time, bool) {
+	s := strings.TrimSpace(line)
+	if i := strings.Index(s, "] "); i >= 0 && strings.HasPrefix(s, "[") {
+		s = strings.TrimSpace(s[i+2:])
+	} else {
+		return time.Time{}, false
+	}
+	if len(s) < 15 {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse("Jan _2 15:04:05", s[:15])
+	if err != nil {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	ts = time.Date(now.Year(), ts.Month(), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), 0, now.Location())
+	if ts.After(now.Add(24 * time.Hour)) {
+		ts = ts.AddDate(-1, 0, 0) // запись из прошлого года
+	}
+	return ts, true
+}
+
 func entwareRunInstall(peer Peer) {
 	fail := func(msg string) {
 		entwareAppendLog(msg)
@@ -425,31 +601,77 @@ func entwareRunInstall(peer Peer) {
 		return
 	}
 
-	showBody, cfgBody := entwareFetchState(httpClient, baseURL)
-	if entwareInstalled(showBody, cfgBody) {
-		done("✅ Entware уже установлен\n")
+	cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
+	if stateErr != nil {
+		fail("❌ не удалось прочитать состояние Entware: " + stateErr.Error() + "\n")
 		return
 	}
 
-	arch, err := entwareArch(httpClient, baseURL)
-	if err != nil {
-		fail(fmt.Sprintf("❌ не удалось определить архитектуру роутера: %v\n", err))
-		return
+	installed := entwareInstalled(cfgBody)
+	if !installed && entwarePresentOnDisk(httpClient, baseURL) {
+		installed = true
+		entwareAppendLog("✅ Entware найден на диске (/opt), в конфиге initrc отсутствует\n")
 	}
-	installerURL, err := entwareInstallerForArch(arch)
+
+	if installed {
+		entwareAppendLog("✅ Entware уже установлен\n")
+	} else {
+		if err := entwareDoInstall(httpClient, baseURL, cfgBody); err != nil {
+			fail("❌ " + err.Error() + "\n")
+			return
+		}
+		entwareAppendLog("✅ Entware установлен\n")
+	}
+
+	if err := keeneticSave(httpClient, baseURL); err != nil {
+		entwareAppendLog(fmt.Sprintf("⚠️ сохранение конфигурации: %v\n", err))
+	} else {
+		entwareAppendLog("✅ конфигурация сохранена\n")
+	}
+
+	// Контракт флоу: Entware установлен ⇒ пароль SSH = пароль роутера.
+	// Шаг выполняется и в ветке «уже установлен»: статус кнопки мог
+	// устареть, а предыдущая попытка могла прерваться после установки.
+	entwareAppendLog("🔑 Смена пароля Entware на пароль роутера...\n")
+	method, err := entwareChangePassword(httpClient, baseURL, routerSSHHost(peer.RouterDomain), peer.RouterPassword)
 	if err != nil {
 		fail("❌ " + err.Error() + "\n")
 		return
 	}
+	entwareAppendLog(fmt.Sprintf("✅ Пароль Entware (root) заменён на пароль роутера (%s, подтверждено)\n", method))
+	done("Готово!\n")
+}
+
+// entwareDoInstall выполняет установку Entware во внутреннюю память роутера:
+// сброс остатков прошлой попытки, подбор установщика по архитектуре, запуск
+// через RCI и ожидание с трансляцией журнала роутера. nil — установлено.
+func entwareDoInstall(httpClient *http.Client, baseURL string, cfgBody []byte) error {
+	// Предыдущая неудачная попытка могла оставить disk заданным: без сброса
+	// повторный set может не запустить установщик (CLI-эквивалент — «no
+	// opkg disk» перед повторной установкой).
+	if cfgField(jsonParse(cfgBody), "disk", "disk") != "" {
+		resetDiskEntware(httpClient, baseURL)
+	}
+
+	arch, hwID, err := entwareVersionInfo(httpClient, baseURL)
+	if err != nil {
+		return fmt.Errorf("не удалось определить архитектуру роутера: %v", err)
+	}
+	installerURL := entwareInstallerForArch(arch, hwID)
 	archLabel := arch
 	if archLabel == "" {
-		archLabel = "mipsel (поле arch отсутствует)"
+		archLabel = "поле arch отсутствует"
+	}
+	if hwID != "" {
+		archLabel += " (" + hwID + ")"
 	}
 	entwareAppendLog(fmt.Sprintf("📦 Установка Entware во внутреннюю память (storage:/), архитектура %s...\n", archLabel))
 	entwareAppendLog("   ↳ " + installerURL + "\n")
 
-	// Отсечка системного лога роутера: из него транслируем ход установки
-	// прямо в лог ncmanager.
+	// Отсечка системного лога роутера и «момент запуска»: из журнала
+	// транслируем ход установки, но только записи не старше запуска (см.
+	// entwareLogLineSince — иначе старая ошибка прервёт успешную установку).
+	startedAt := time.Now().Add(-2 * time.Minute)
 	routerLogPos := -1
 	if text, lerr := keeneticGetText(httpClient, baseURL, "/ci/log"); lerr == nil {
 		routerLogPos = len(text)
@@ -464,17 +686,14 @@ func entwareRunInstall(peer Peer) {
 		// работу на роутере, поэтому просто продолжаем ждать.
 		entwareAppendLog(fmt.Sprintf("⚠️ Запрос к роутеру не завершился (%v) — продолжаем ожидание\n", rciErr))
 	case httpStatus != http.StatusOK && httpStatus != http.StatusAccepted:
-		fail(fmt.Sprintf("❌ Роутер отклонил установку (HTTP %d): %s\n", httpStatus, strings.TrimSpace(string(body))))
-		return
+		return fmt.Errorf("роутер отклонил установку (HTTP %d): %s", httpStatus, strings.TrimSpace(string(body)))
 	case rciHasError(body):
-		fail(fmt.Sprintf("❌ Роутер отклонил установку: %s\n", strings.TrimSpace(string(body))))
-		return
+		return fmt.Errorf("роутер отклонил установку: %s", strings.TrimSpace(string(body)))
 	}
 
 	entwareAppendLog("⏳ Ожидание развёртывания Entware (до 8 минут)...\n")
 	deadline := time.Now().Add(entwareInstallTimeout)
 	lastReport := time.Now()
-	installed := false
 	for time.Now().Before(deadline) {
 		time.Sleep(entwarePollInterval)
 		if time.Since(lastReport) >= entwareReportInterval {
@@ -495,41 +714,37 @@ func entwareRunInstall(peer Peer) {
 					if line == "" || !entwareRouterLogLine(line) {
 						continue
 					}
+					ts, parsed := entwareLogLineTime(line)
+					if parsed && ts.Before(startedAt) {
+						// Запись прошлой попытки (журнал прочитан с начала):
+						// ни показываем, ни учитываем.
+						continue
+					}
 					entwareAppendLog("   ↳ " + line + "\n")
+					if !parsed {
+						// Фрагмент со сдвинутого буфера: показали, но на
+						// нём никаких решений не принимаем.
+						continue
+					}
 					if entwareRouterLogFailed(line) {
-						fail("❌ Установка прервана на роутере (см. строки выше)\n")
-						return
+						return fmt.Errorf("установка прервана на роутере (см. строки выше)")
+					}
+					// Последний шаг установщика — завершение: конфиг может
+					// остаться без initrc, поэтому полагаемся и на журнал.
+					if entwareRouterLogDone(line) {
+						return nil
 					}
 				}
 			}
 		}
 
-		showBody, cfgBody = entwareFetchState(httpClient, baseURL)
-		if entwareInstalled(showBody, cfgBody) {
-			installed = true
-			break
+		// Ошибка чтения во время ожидания — транзиентная, просто ждём дальше.
+		cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
+		if stateErr == nil && entwareInstalled(cfgBody) {
+			return nil
 		}
 	}
-	if !installed {
-		fail("❌ Таймаут: Entware не установился за отведённое время\n")
-		return
-	}
-	entwareAppendLog("✅ Entware установлен\n")
-
-	if err := keeneticSave(httpClient, baseURL); err != nil {
-		entwareAppendLog(fmt.Sprintf("⚠️ сохранение конфигурации: %v\n", err))
-	} else {
-		entwareAppendLog("✅ конфигурация сохранена\n")
-	}
-
-	entwareAppendLog("🔑 Смена пароля Entware на пароль роутера...\n")
-	method, err := entwareChangePassword(httpClient, baseURL, routerSSHHost(peer.RouterDomain), peer.RouterPassword)
-	if err != nil {
-		fail("❌ " + err.Error() + "\n")
-		return
-	}
-	entwareAppendLog(fmt.Sprintf("✅ Пароль Entware (root) заменён на пароль роутера (%s, подтверждено)\n", method))
-	done("Готово!\n")
+	return fmt.Errorf("таймаут: Entware не установился за отведённое время")
 }
 
 // entwareHttpPost выполняет POST с произвольным content-type.
@@ -619,17 +834,17 @@ type rciExecVariant struct {
 	payload any
 }
 
-// entwareExecShVariants — варианты RCI-представления CLI-команды
+// entwareExecVariants — варианты RCI-представления CLI-команды
 // `exec {path} [{arg1} … [{arg8}]]`: аргументы становятся ключами с именами
 // из синтаксиса (path, arg1, arg2), кавычки не участвуют.
-func entwareExecShVariants(script string) []rciExecVariant {
+func entwareExecVariants(path, script string) []rciExecVariant {
 	return []rciExecVariant{
 		// path=sh, arg1=-c, arg2=скрипт — это и есть «exec sh»
-		{"", map[string]any{"exec": map[string]any{"path": "sh", "arg1": "-c", "arg2": script}}},
-		{"/exec", map[string]any{"path": "sh", "arg1": "-c", "arg2": script}},
+		{"", map[string]any{"exec": map[string]any{"path": path, "arg1": "-c", "arg2": script}}},
+		// ресурс /rci/exec
+		{"/exec", map[string]any{"path": path, "arg1": "-c", "arg2": script}},
 		// запасная форма: первый аргумент — сам скрипт
-		{"", map[string]any{"exec": map[string]any{"path": "sh", "arg1": script}}},
-		{"", map[string]any{"exec": map[string]any{"path": "/bin/sh", "arg1": "-c", "arg2": script}}},
+		{"", map[string]any{"exec": map[string]any{"path": path, "arg1": script}}},
 	}
 }
 
@@ -637,9 +852,21 @@ func entwareExecShVariants(script string) []rciExecVariant {
 // CLI-синтаксис `exec {path} [{arg1} … [{arg8}]]` отражается в JSON как
 // {"exec":{"path":…,"arg1":…}}. Кавычки не нужны вообще: аргументы уходят
 // строками JSON. Возвращает вывод и флаг «скрипт точно выполнялся».
+//
+// Сначала «sh» (как в CLI), при неудаче — /bin/sh (шелл NDMS): «sh» может
+// резолвиться в сломанный /opt/bin/sh, например после установки установщика
+// не того конца байт («Exec format error»).
 func entwareExecShRCI(httpClient *http.Client, baseURL, script string) (string, bool) {
+	if out, ran := entwareExecRCI(httpClient, baseURL, "sh", script); ran {
+		return out, true
+	}
+	return entwareExecRCI(httpClient, baseURL, "/bin/sh", script)
+}
+
+// entwareExecRCI выполняет скрипт через exec с указанной программой.
+func entwareExecRCI(httpClient *http.Client, baseURL, path, script string) (string, bool) {
 	var lastNote string
-	for _, v := range entwareExecShVariants(script) {
+	for _, v := range entwareExecVariants(path, script) {
 		body, status, err := rciPostTo(httpClient, baseURL, v.path, v.payload)
 		if err != nil {
 			lastNote = err.Error()
@@ -656,6 +883,16 @@ func entwareExecShRCI(httpClient *http.Client, baseURL, script string) (string, 
 		// Пустой ответ — молчаливый no-op (поле не распознано), пробуем дальше.
 		if text == "" || text == "{}" || text == "[]" {
 			lastNote = fmt.Sprintf("HTTP %d: пустой ответ", status)
+			continue
+		}
+		// exec не дошёл до скрипта (программа не запустилась) — это не вывод
+		// нашего скрипта, а причина попробовать другой вариант.
+		if strings.Contains(text, "Failed to execute") || strings.Contains(text, "Exec format error") {
+			compact := strings.Join(strings.Fields(text), " ")
+			if len(compact) > 160 {
+				compact = compact[:160] + "…"
+			}
+			lastNote = "программа не запустилась: " + compact
 			continue
 		}
 		return text, true

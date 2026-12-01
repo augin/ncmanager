@@ -62,28 +62,105 @@ func preferIPv4(ips []net.IPAddr) []net.IPAddr {
 	return sorted
 }
 
-// routerDialContext подключается к адресам роутера по одному с коротким
-// таймаутом, предпочитая IPv4. Мёртвые адреса (частое явление для
-// ретрансляторов KeenDNS) быстро пропускаются.
-func routerDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+// routerGoodIPTTL — сколько помнится последний рабочий адрес роутера.
+const routerGoodIPTTL = 10 * time.Minute
+
+type routerGoodIPEntry struct {
+	ip net.IP
+	ts time.Time
+}
+
+var (
+	routerGoodIPMu sync.Mutex
+	routerGoodIP   = map[string]routerGoodIPEntry{}
+)
+
+// rememberRouterGoodIP запоминает адрес, на котором соединение реально// работало: релей KeenDNS отдаёт разные IP (среди них бывают мёртвые), и
+// DNS в момент проверки может вернуть только мёртвый — тогда вспоминаем
+// последний рабочий адрес и пробуем его первым.
+func rememberRouterGoodIP(host string, ip net.IP) {
+	routerGoodIPMu.Lock()
+	routerGoodIP[host] = routerGoodIPEntry{ip: ip, ts: time.Now()}
+	routerGoodIPMu.Unlock()
+}
+
+// preferredRouterIPs — кандидаты для подключения: сначала последний
+// рабочий адрес, затем все из DNS в порядке preferIPv4 (без дублей).
+func preferredRouterIPs(host string, ips []net.IPAddr) []net.IPAddr {
+	ordered := preferIPv4(ips)
+	routerGoodIPMu.Lock()
+	e, ok := routerGoodIP[host]
+	routerGoodIPMu.Unlock()
+	if !ok || time.Since(e.ts) > routerGoodIPTTL {
+		return ordered
+	}
+	out := make([]net.IPAddr, 0, len(ordered)+1)
+	out = append(out, net.IPAddr{IP: e.ip})
+	for _, a := range ordered {
+		if !a.IP.Equal(e.ip) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// routerTLSProbeTimeout — пробный TLS-хендшейк при выборе адреса роутера.
+const routerTLSProbeTimeout = 3 * time.Second
+
+// routerLookupIP выделено под переменную ради тестов выбора адреса.
+var routerLookupIP = net.DefaultResolver.LookupIPAddr
+
+// routerDialContext подключается к адресу роутера, пропуская «мёртвые» адреса.
+//
+// У KeenDNS за доменом обычно несколько IP-релеев, и один из них бывает
+// чёрной дырой: TCP поднимается, а TLS-хендшейк висит молча (проверено на
+// живом роутере: один IP отдаёт 401 за0,3с, второй молчит). curl в этом
+// случае сам переключается на следующий адрес, а стандартный транспорт —
+// нет: он упирается в TLSHandshakeTimeout и повторяет ту же ошибку.
+// Поэтому для https адреса проверяются пробным хендшейком (checkTLS).
+func routerDialContext(ctx context.Context, network, addr string, checkTLS bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := routerLookupIP(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	var firstErr error
-	for _, ip := range preferIPv4(ips) {
+	for _, ip := range preferredRouterIPs(host, ips) {
+		target := net.JoinHostPort(ip.IP.String(), port)
 		d := net.Dialer{Timeout: routerDialTimeout}
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-		if err == nil {
+		conn, err := d.DialContext(ctx, network, target)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !checkTLS {
+			rememberRouterGoodIP(host, ip.IP)
 			return conn, nil
 		}
-		if firstErr == nil {
-			firstErr = err
+		// Пробный хендшейк на отдельном соединении: транспорт делает свой,
+		// поэтому здоровый адрес берём заново.
+		probeErr := routerTLSProbe(ctx, conn, host)
+		conn.Close()
+		if probeErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", target, probeErr)
+			}
+			continue
 		}
+		fresh, err := d.DialContext(ctx, network, target)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		rememberRouterGoodIP(host, ip.IP)
+		return fresh, nil
 	}
 	if firstErr == nil {
 		firstErr = fmt.Errorf("no addresses for %s", host)
@@ -91,10 +168,33 @@ func routerDialContext(ctx context.Context, network, addr string) (net.Conn, err
 	return nil, firstErr
 }
 
+// routerTLSProbe — быстрый пробный TLS-хендшейк: отличает живой адрес от
+// «TCP есть, TLS молчит». Сертификат здесь не проверяется — его проверяет
+// сам транспорт при реальном запросе.
+func routerTLSProbe(ctx context.Context, conn net.Conn, serverName string) error {
+	deadline := time.Now().Add(routerTLSProbeTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: true,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("TLS handshake: %w", err)
+	}
+	return nil
+}
+
 // newRouterTransport создаёт транспорт с диалером routerDialContext.
+// Флаг insecure одновременно означает «схема https» — для неё адреса
+// проверяются пробным TLS-хендшейком (см. routerDialContext).
 func newRouterTransport(insecure bool) *http.Transport {
 	t := &http.Transport{
-		DialContext:         routerDialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return routerDialContext(ctx, network, addr, insecure)
+		},
 		MaxIdleConns:        10,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second,
@@ -550,34 +650,61 @@ type ComponentInfo struct {
 	Size         int
 }
 
+// keeneticGetComponents запрашивает список компонентов у роутера.
+//
+// Пустой или неполный ответ — типичный сбой медленного пути до роутера
+// (встречался на KeenDNS): такие ошибки повторяем один раз, а в текст// ошибки кладём кусок реального тела ответа, иначе непонятно, что роутер
+// вернул. Транспортные ошибки не повторяем — они и так долгие.
 func keeneticGetComponents(httpClient *http.Client, baseURL string) (map[string]ComponentInfo, error) {
 	payload := map[string]any{
 		"components": map[string]any{
 			"list": map[string]any{},
 		},
 	}
-	body, status, err := keeneticRciPost(httpClient, baseURL, payload)
-	if err != nil {
-		return nil, fmt.Errorf("components list request failed: %v", err)
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("components list HTTP %d", status)
-	}
 
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt > 1 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+
+		body, status, err := keeneticRciPost(httpClient, baseURL, payload)
+		if err != nil {
+			return nil, fmt.Errorf("components list request failed: %v", err)
+		}
+		if status != http.StatusOK {
+			lastErr = fmt.Errorf("components list HTTP %d: %s", status, responseSnippet(body))
+			continue
+		}
+
+		result, perr := parseComponentsResponse(body)
+		if perr == nil {
+			log.Printf("RCI keeneticGetComponents: found %d components", len(result))
+			return result, nil
+		}
+		lastErr = perr
+	}
+	return nil, lastErr
+}
+
+// parseComponentsResponse разбирает ответ components/list. В ошибку попадает
+// обрезанное тело ответа — чтобы по сообщению было видно, что реально
+// пришло от роутера.
+func parseComponentsResponse(body []byte) (map[string]ComponentInfo, error) {
 	var resp map[string]any
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("components list parse error: %v", err)
+		return nil, fmt.Errorf("components list parse error: %s", responseSnippet(body))
 	}
 
 	result := make(map[string]ComponentInfo)
 
 	comps, ok := resp["components"].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("no components key in response")
+		return nil, fmt.Errorf("no components key in response: %s", responseSnippet(body))
 	}
 	list, ok := comps["list"].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("no components.list key in response")
+		return nil, fmt.Errorf("no components.list key in response: %s", responseSnippet(body))
 	}
 
 	if componentDict, ok := list["component"].(map[string]any); ok {
@@ -602,11 +729,21 @@ func keeneticGetComponents(httpClient *http.Client, baseURL string) (map[string]
 	}
 
 	if len(result) == 0 {
-		return nil, fmt.Errorf("no components found in response")
+		return nil, fmt.Errorf("no components found in response: %s", responseSnippet(body))
 	}
-
-	log.Printf("RCI keeneticGetComponents: found %d components", len(result))
 	return result, nil
+}
+
+// responseSnippet — обрезанное тело ответа для сообщений об ошибках.
+func responseSnippet(body []byte) string {
+	s := strings.Join(strings.Fields(string(body)), " ")
+	if len(s) > 240 {
+		s = s[:240] + "…"
+	}
+	if s == "" {
+		return "<пусто>"
+	}
+	return s
 }
 
 func isSystemComponent(name string) bool {

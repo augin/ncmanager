@@ -15,73 +15,62 @@ import (
 func TestEntwareInstalled(t *testing.T) {
 	tests := []struct {
 		name     string
-		show     string
 		cfg      string
 		expected bool
 	}{
 		{
 			name:     "нет данных",
-			show:     "",
 			cfg:      "",
 			expected: false,
-		},
-		{
-			name:     "show: установлен явно",
-			show:     `{"installed":true}`,
-			cfg:      "",
-			expected: true,
-		},
-		{
-			name:     "show: не установлен",
-			show:     `{"installed":false}`,
-			cfg:      `{"disk":"","initrc":""}`,
-			expected: false,
-		},
-		{
-			name:     "show: status=installed",
-			show:     `{"opkg":{"status":"installed"}}`,
-			cfg:      "",
-			expected: true,
 		},
 		{
 			name:     "конфиг: диск и initrc после установки",
-			show:     "",
 			cfg:      `{"disk":"storage:/","initrc":"/opt/etc/init.d/rc.unslung"}`,
 			expected: true,
 		},
 		{
 			name:     "конфиг с обёрткой узла",
-			show:     "",
 			cfg:      `{"opkg":{"disk":"storage:/","initrc":"/opt/etc/init.d/rc.unslung"}}`,
 			expected: true,
 		},
 		{
+			// Реальный ответ Keenetic Giga (KN-1011): значения в объектах.
+			name:     "конфиг: значения лежат в объектах (живой ответ Giga)",
+			cfg:      `{"disk":{"disk":"storage:/"},"initrc":{"path":"/opt/etc/init.d/rc.unslung"}}`,
+			expected: true,
+		},
+		{
+			name:     "конфиг: объект disk без initrc (установка не завершена)",
+			cfg:      `{"disk":{"disk":"storage:/"}}`,
+			expected: false,
+		},
+		{
+			name:     "конфиг: initrc объектом, но значение по умолчанию",
+			cfg:      `{"disk":{"disk":"storage:/"},"initrc":{"path":"/opt/etc/initrc"}}`,
+			expected: false,
+		},
+		{
 			name:     "конфиг: диск задан, но initrc ещё не настроен",
-			show:     "",
 			cfg:      `{"disk":"storage:/"}`,
 			expected: false,
 		},
 		{
 			name:     "конфиг: initrc остался значением по умолчанию",
-			show:     "",
 			cfg:      `{"disk":"storage:/","initrc":"/opt/etc/initrc"}`,
 			expected: false,
 		},
 		{
 			name:     "конфиг: пустой диск",
-			show:     "",
 			cfg:      `{"disk":"","initrc":"/opt/etc/init.d/rc.unslung"}`,
 			expected: false,
 		},
 		{
 			name:     "конфиг: диск задан только пробелами",
-			show:     "",
 			cfg:      `{"disk":"   ","initrc":"/opt/etc/init.d/rc.unslung"}`,
 			expected: false,
 		},
 		{
 			name:     "не-JSON",
-			show:     "<html></html>",
 			cfg:      "oops",
 			expected: false,
 		},
@@ -89,9 +78,9 @@ func TestEntwareInstalled(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := entwareInstalled([]byte(tt.show), []byte(tt.cfg))
+			got := entwareInstalled([]byte(tt.cfg))
 			if got != tt.expected {
-				t.Errorf("entwareInstalled(%q, %q) = %v, want %v", tt.show, tt.cfg, got, tt.expected)
+				t.Errorf("entwareInstalled(%q) = %v, want %v", tt.cfg, got, tt.expected)
 			}
 		})
 	}
@@ -142,34 +131,37 @@ func TestJSONFindDeep(t *testing.T) {
 }
 
 func TestEntwareInstallerForArch(t *testing.T) {
+	const (
+		aarch64 = "https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz"
+		mipsel  = "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz"
+		mipssf  = "https://bin.entware.net/mipssf-k3.4/installer/mips-installer.tar.gz"
+	)
 	tests := []struct {
+		name     string
 		arch     string
+		hwID     string
 		expected string
-		wantErr  bool
 	}{
-		{arch: "aarch64", expected: "https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz"},
-		{arch: "mips", expected: "https://bin.entware.net/mipssf-k3.4/installer/mips-installer.tar.gz"},
-		{arch: "mipsel", expected: "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz"},
-		// Старая прошивка без поля arch — mipsel как самый распространённый.
-		{arch: "", expected: "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz"},
-		{arch: " MIPSEL ", expected: "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz"},
-		{arch: "riscv", wantErr: true},
+		{name: "aarch64", arch: "aarch64", expected: aarch64},
+		{name: "arm64", arch: "arm64", expected: aarch64},
+		{name: "mipsel", arch: "mipsel", expected: mipsel},
+		{name: "пустой arch", arch: "", expected: mipsel},
+		{name: "не-ARM неизвестный arch → mipsel", arch: "riscv", expected: mipsel},
+		// Регрессия: Giga KN-1011 отдаёт arch="mips", а установщик у неё
+		// mipsel (на живом роутере mipssf давал Exec format error).
+		{name: "KN-1011:mips → mipsel", arch: "mips", hwID: "KN-1011", expected: mipsel},
+		{name: "неизвестная mips-модель → mipsel", arch: "mips", hwID: "KN-9999", expected: mipsel},
+		// Big-endian модели из документации Keenetic — исключение.
+		{name: "Giga SE KN-2410 → mipssf", arch: "mips", hwID: "KN-2410", expected: mipssf},
+		{name: "Ultra SE KN-2510 → mipssf", arch: "mips", hwID: "KN-2510", expected: mipssf},
+		{name: "DSL KN-2010 → mipssf", arch: "mips", hwID: "KN-2010", expected: mipssf},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.arch, func(t *testing.T) {
-			got, err := entwareInstallerForArch(tt.arch)
-			if tt.wantErr {
-				if err == nil {
-					t.Errorf("entwareInstallerForArch(%q) error = nil, want error", tt.arch)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("entwareInstallerForArch(%q) unexpected error: %v", tt.arch, err)
-			}
+		t.Run(tt.name, func(t *testing.T) {
+			got := entwareInstallerForArch(tt.arch, tt.hwID)
 			if got != tt.expected {
-				t.Errorf("entwareInstallerForArch(%q) = %q, want %q", tt.arch, got, tt.expected)
+				t.Errorf("entwareInstallerForArch(%q, %q) = %q, want %q", tt.arch, tt.hwID, got, tt.expected)
 			}
 		})
 	}
@@ -194,6 +186,8 @@ func TestEntwareRouterLog(t *testing.T) {
 		`installer: Critical error: Продолжение установки невозможно!`,
 		`ndm: Opkg::Manager: /opt/etc/init.d/doinstall: exit code 1.`,
 		`installer: Выход из установки.`,
+		// Живой случай: установщик не того конца байт не смог стартовать.
+		`[E] Dec  1 01:07:32 ndm: Opkg::Manager: process /opt/etc/init.d/doinstall: failed to start.`,
 	}
 	for _, line := range failed {
 		if !entwareRouterLogFailed(line) {
@@ -323,9 +317,61 @@ func TestEntwareInterpretPassword(t *testing.T) {
 	}
 }
 
+func TestEntwareOpkgTarget(t *testing.T) {
+	tests := []struct {
+		arch   string
+		hwID   string
+		expect string
+	}{
+		{"aarch64", "", "aarch64-k3.10"},
+		{"arm64", "", "aarch64-k3.10"},
+		{"mipsel", "", "mipsel-k3.4"},
+		// KN-1011 отдаёт arch=mips, но это не ARM и не BE-модель → mipsel.
+		{"mips", "KN-1011", "mipsel-k3.4"},
+		// Big-endian модели — их цель mips-k3.4.
+		{"mips", "KN-2410", "mips-k3.4"},
+		{"", "", "mipsel-k3.4"},
+	}
+	for _, tt := range tests {
+		got := entwareOpkgTarget(tt.arch, tt.hwID)
+		if got != tt.expect {
+			t.Errorf("entwareOpkgTarget(%q, %q) = %q, want %q", tt.arch, tt.hwID, got, tt.expect)
+		}
+	}
+}
+
+func TestProbeRetryable(t *testing.T) {
+	// Транзиентные сбои релейного пути — повторяем.
+	retry := []string{
+		"роутер недоступен: auth failed: TLS handshake timeout",
+		"не удалось получить компоненты: no components found in response",
+		"не удалось прочитать состояние Entware: rci request failed",
+		"роутер не ответил за 150 сек — проверьте доступность",
+	}
+	for _, m := range retry {
+		if !probeRetryable(m) {
+			t.Errorf("%q: хотели повтор", m)
+		}
+	}
+
+	// Постоянные причины — не повторяем (роутер ответил по существу).
+	permanent := []string{
+		"не заданы данные роутера",
+		"роутер не поддерживает установку: компонент OPKG не установлен",
+		"Entware не установлен — сначала нажмите «Установить Entware»",
+		"firc уже установлен",
+		"установка доступна",
+	}
+	for _, m := range permanent {
+		if probeRetryable(m) {
+			t.Errorf("%q: повтор не нужен", m)
+		}
+	}
+}
+
 func TestEntwareExecShVariants(t *testing.T) {
 	script := entwarePasswordOneLine("secret")
-	variants := entwareExecShVariants(script)
+	variants := entwareExecVariants("sh", script)
 	if len(variants) < 3 {
 		t.Fatalf("got %d variants, want at least 3", len(variants))
 	}

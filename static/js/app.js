@@ -542,6 +542,7 @@ function renderPeers(peers) {
      					<button onclick="configureComponents('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px">Настроить компоненты</button>
      					<button onclick="configureDnsRouter('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px">Настроить DNS</button>
      					<button id="entwareBtn-${p.id}" onclick="installEntware('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px" disabled title="Проверка поддержки установки...">Установить Entware</button>
+     					<button id="fircBtn-${p.id}" onclick="installFirc('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px" disabled title="Проверка поддержки установки...">Установить firc</button>
      				</div>
    				</div>
   			</td>
@@ -561,6 +562,7 @@ function renderPeers(peers) {
 	}
 	applyCachedRouterStatus();
 	refreshEntwareButtons();
+	refreshFircButtons();
 }
 
 function updatePeerStats(peers) {
@@ -726,9 +728,11 @@ function togglePeerDetails(id, e) {
 		if (isHidden) {
 			expandedPeers.clear();
 			expandedPeers.add(id);
-			// Кнопка «Установить Entware» активна, только когда роутер
-			// поддерживает установку и Entware ещё не установлен.
-			loadEntwareStatus(id);
+			// Раскрытие карточки — явное действие: проверяем состояние
+			// свежо, минуя 60-секундный кэш (иначе после установки или
+			// удаления Entware кнопка ещё минуту показывает старое).
+			loadEntwareStatus(id, true);
+			loadFircStatus(id, true);
 		} else {
 			expandedPeers.delete(id);
 		}
@@ -903,7 +907,7 @@ async function loadEntwareStatus(id, force) {
 	try {
 		// Проверка идёт к роутеру (авторизация + компоненты + состояние),
 		// поэтому таймаут берём с запасом против обычного GET.
-		const res = await xhr('GET', '/peers/keenetic-entware-status/' + encodeURIComponent(id), null, { timeout: 120000 });
+		const res = await xhr('GET', '/peers/keenetic-entware-status/' + encodeURIComponent(id), null, { timeout: 180000 });
 		if (!res.ok) {
 			applyEntwareButton(id, { supported: false, installed: false, message: 'не удалось проверить роутер' });
 			return;
@@ -919,6 +923,55 @@ async function loadEntwareStatus(id, force) {
 
 function refreshEntwareButtons() {
 	for (const id of expandedPeers) loadEntwareStatus(id);
+}
+
+// Состояние firc по пирам: кэш на 60 секунд, как и у Entware.
+const fircStatusCache = new Map();
+
+function applyFircButton(id, st) {
+	const btn = document.getElementById('fircBtn-' + id);
+	if (!btn) return;
+	btn.disabled = !(st && st.supported && !st.installed);
+	if (!st) {
+		btn.title = 'Проверка поддержки установки...';
+	} else if (st.installed) {
+		btn.title = 'firc уже установлен';
+	} else if (st.supported) {
+		btn.title = 'Установить firc (пакет Entware из repo.hoaxisr.ru)';
+	} else {
+		btn.title = st.message || 'Entware не установлен';
+	}
+}
+
+// loadFircStatus узнаёт, установлен ли firc (для него нужен установленный
+// Entware). Кнопка активна только когда Entware есть, а firc ещё нет.
+async function loadFircStatus(id, force) {
+	const btn = document.getElementById('fircBtn-' + id);
+	if (!btn) return;
+	const actions = document.getElementById('router-actions-' + id);
+	if (actions && actions.style.display === 'none') return;
+	const cached = fircStatusCache.get(id);
+	if (!force && cached && Date.now() - cached.ts < 60000) {
+		applyFircButton(id, cached);
+		return;
+	}
+	try {
+		const res = await xhr('GET', '/peers/firc-status/' + encodeURIComponent(id), null, { timeout: 180000 });
+		if (!res.ok) {
+			applyFircButton(id, { supported: false, installed: false, message: 'не удалось проверить роутер' });
+			return;
+		}
+		const data = await res.json();
+		data.ts = Date.now();
+		fircStatusCache.set(id, data);
+		applyFircButton(id, data);
+	} catch (e) {
+		applyFircButton(id, { supported: false, installed: false, message: 'не удалось проверить роутер' });
+	}
+}
+
+function refreshFircButtons() {
+	for (const id of expandedPeers) loadFircStatus(id);
 }
 
 const MIN_REASONABLE_DATE = new Date('2020-01-01T00:00:00Z').getTime();
@@ -1452,6 +1505,82 @@ async function installEntware(id) {
 				if (dlBtn) dlBtn.style.display = '';
 				entwareStatusCache.delete(id);
 				loadEntwareStatus(id, true);
+			}
+		}, 500);
+	} catch (e) {
+		log.textContent += '❌ Ошибка: ' + e.message + '\n';
+		if (closeBtn) closeBtn.style.display = '';
+		if (dlBtn) dlBtn.style.display = '';
+	}
+}
+
+// installFirc устанавливает пакет firc из Entware-репозитория repo.hoaxisr.ru.
+async function installFirc(id) {
+	const routerDomain = document.getElementById('rd-' + id).value.trim();
+	const routerLogin = document.getElementById('rl-' + id).value.trim();
+	const routerPassword = document.getElementById('rp-' + id).value;
+	if (!routerDomain) return alert('Укажите домен/адрес роутера');
+	if (!routerLogin) return alert('Укажите логин');
+	if (!routerPassword) return alert('Укажите пароль');
+
+	await savePeerRouter(id, true);
+	_keeneticPeerId = id;
+
+	const log = document.getElementById('routerLog');
+	if (!log) return;
+	log.textContent = 'Установка firc...\n';
+	log.scrollTop = log.scrollHeight;
+
+	const closeBtn = document.getElementById('routerCloseBtn');
+	if (closeBtn) closeBtn.style.display = 'none';
+	const dlBtn = document.getElementById('keeneticDownloadBtn');
+	if (dlBtn) dlBtn.style.display = 'none';
+
+	closeAllModals();
+	document.getElementById('routerModal').classList.add('show');
+	log.style.display = '';
+
+	try {
+		log.textContent += '📡 Подключение к ' + routerDomain + '...\n';
+		const startRes = await xhr('POST', '/firc/apply', { peerId: id });
+		if (!startRes.ok) {
+			log.textContent += '❌ Ошибка запуска: ' + (await startRes.text()) + '\n';
+			if (closeBtn) closeBtn.style.display = '';
+			if (dlBtn) dlBtn.style.display = '';
+			return;
+		}
+
+		let pollCount = 0;
+		const poll = setInterval(async () => {
+			pollCount++;
+			try {
+				const statusRes = await xhr('GET', '/firc/apply/status');
+				if (statusRes.ok) {
+					const data = await statusRes.json();
+					if (data.log) {
+						log.textContent = data.log;
+						log.scrollTop = log.scrollHeight;
+					}
+					if (data.status === 'completed' || data.status === 'failed') {
+						clearInterval(poll);
+						if (closeBtn) closeBtn.style.display = '';
+						if (dlBtn) dlBtn.style.display = '';
+						fircStatusCache.delete(id);
+						await loadFircStatus(id, true);
+						await loadPeers();
+					}
+				}
+			} catch (e) {
+				console.error('firc poll error:', e);
+			}
+			// opkg update/install качают пакеты — поллинг на10 минут.
+			if (pollCount > 1200) {
+				clearInterval(poll);
+				log.textContent += '\n⏰ Таймаут ожидания\n';
+				if (closeBtn) closeBtn.style.display = '';
+				if (dlBtn) dlBtn.style.display = '';
+				fircStatusCache.delete(id);
+				loadFircStatus(id, true);
 			}
 		}, 500);
 	} catch (e) {

@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestRouterBaseURLs(t *testing.T) {
@@ -190,5 +196,126 @@ func TestIsSystemComponent(t *testing.T) {
 		if isSystemComponent(name) {
 			t.Errorf("%q must NOT be a system component", name)
 		}
+	}
+}
+
+// newRouterTestEndpoints поднимает «живой» TLS-сервер на 127.0.0.2 и
+// «чёрную дыру» (TCP принимает, TLS молчит) на 127.0.0.1 — на одном порту,
+// для тестов выбора адреса роутера.
+func newRouterTestEndpoints(t *testing.T) int {
+	t.Helper()
+	healthy, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("127.0.0.2 недоступен: %v", err)
+	}
+	port := healthy.Addr().(*net.TCPAddr).Port
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	_ = srv.Listener.Close()
+	srv.Listener = healthy
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	black, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("blackhole listen: %v", err)
+	}
+	t.Cleanup(func() { black.Close() })
+	go func() {
+		for {
+			c, err := black.Accept()
+			if err != nil {
+				return
+			}
+			_ = c // молчим: пробный хендшейк истекает по таймауту
+		}
+	}()
+	return port
+}
+
+// cleanGoodIP убирает запомненный адрес, чтобы тесты не влияли друг на друга.
+func cleanGoodIP(host string) {
+	routerGoodIPMu.Lock()
+	delete(routerGoodIP, host)
+	routerGoodIPMu.Unlock()
+}
+
+// TestRouterDialContextSkipsBlackholeIP: DNS отдаёт мёртвый адрес первым —
+// диалер обязан его пропустить (проба TLS) и уйти на живой.
+func TestRouterDialContextSkipsBlackholeIP(t *testing.T) {
+	port := newRouterTestEndpoints(t)
+
+	oldLookup := routerLookupIP
+	routerLookupIP = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("127.0.0.1")},
+			{IP: net.ParseIP("127.0.0.2")},
+		}, nil
+	}
+	defer func() { routerLookupIP = oldLookup }()
+	cleanGoodIP("routertest.local")
+
+	client := &http.Client{
+		Transport: newRouterTransport(true),
+		Timeout:   20 * time.Second,
+	}
+	resp, err := client.Get(fmt.Sprintf("https://routertest.local:%d/", port))
+	if err != nil {
+		t.Fatalf("запрос не прошёл (диалер не пропустил чёрную дыру?): %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Errorf("тело = %q, want ok", body)
+	}
+}
+
+// TestRouterDialContextRemembersGoodIP: после успешного соединения адрес
+// запоминается, и когда DNS в следующий раз отдаёт только мёртвый адрес
+// (типичная ситуация с релеем KeenDNS), запрос всё равно идёт на живой.
+func TestRouterDialContextRemembersGoodIP(t *testing.T) {
+	port := newRouterTestEndpoints(t)
+	cleanGoodIP("routertest.local")
+
+	calls := 0
+	oldLookup := routerLookupIP
+	routerLookupIP = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		calls++
+		if calls == 1 {
+			// Первый запрос: в ответе есть и мёртвый, и живой адрес.
+			return []net.IPAddr{
+				{IP: net.ParseIP("127.0.0.1")},
+				{IP: net.ParseIP("127.0.0.2")},
+			}, nil
+		}
+		// Дальше DNS отдаёт ТОЛЬКО мёртвый адрес.
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	defer func() { routerLookupIP = oldLookup }()
+
+	client := &http.Client{
+		Transport: newRouterTransport(true),
+		Timeout:   20 * time.Second,
+	}
+	url := fmt.Sprintf("https://routertest.local:%d/", port)
+
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("первый запрос: %v", err)
+	}
+	resp.Body.Close()
+
+	// Новое соединение (пул сбрасываем), DNS уже отдаёт только мёртвый.
+	client.CloseIdleConnections()
+	resp2, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("второй запрос: запомненный живой адрес не сработал: %v", err)
+	}
+	defer resp2.Body.Close()
+	body, _ := io.ReadAll(resp2.Body)
+	if string(body) != "ok" {
+		t.Errorf("тело = %q, want ok", body)
 	}
 }
