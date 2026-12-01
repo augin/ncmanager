@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.21.3
+- **update**: шаблоны DNS-маршрутизации обновлены из [awg-manager](https://github.com/hoaxisr/awg-manager) (ветка `develop`, `internal/presets/defaults.json`): 76 → 82 шаблона — пересобраны из `.srs`-каталога Gemini, Kino.pub, Discord и «Все игры», добавлены PayPal, Xiaomi IoT / Mi Home, Bungie, EA, Disney+, Facebook; групповые шаблоны (`Все игры`, `Всё медиа`, `Meta`, `Google`) собраны как объединение `covers`, потому что в каталоге у них нет прямых DNS-данных; `BrawlStars` в каталоге отсутствует и сохранён как есть
+- **note**: каталог — источник пресетов для кнопки «Готовые маршруты»; существующие маршруты пользователя не изменяются
+
 ## v1.21.2
 - **feat**: кнопка «Настроить маршрутизацию firc» — импортирует правила со страницы «DNS маршрутизация» в firc: из маршрутов генерируется `/opt/etc/firc/groups.yaml` (маршрут → группа, домен → правило `namespace` с поддоменами, подсеть → `subnet`/`subnet6`, `enable` сохраняется), файл заливается механизмом внутреннего хранилища Keenetic (`POST /rci/put` → `POST /fui` multipart, корень `storage:` = `/opt`), затем `/opt/etc/init.d/S99firc restart` и проверка, что `fircd` запустился; старый `groups.yaml` сохраняется в `groups.yaml.bak`, размер файла сверяется после заливки. API `/api/firc/import-routes`, `/api/firc/import-routes/status`
 - **feat**: интерфейс группы берётся из данных пира (иначе — единственный WireGuard роутера) и маппится в kernel-имя (`Wireguard0` → `nwg0`) тем же RCI-запросом `system-name`, что использует firc: `groups.yaml` хранит kernel-имена

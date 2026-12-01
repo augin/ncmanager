@@ -35,7 +35,7 @@ const (
 	authHashFile         = "data/.auth"
 	authSecretFile       = "data/.secret"
 	encryptionKeyFile    = "data/.key"
-	presetsFile          = "presets/dns-routes.json"
+	presetsFile          = "presets/dns-routes.json" // каталог шаблонов, импортирован из awg-manager (develop, internal/presets/defaults.json)
 	amneziaConfDir       = "/etc/amnezia/amneziawg"
 	wireguardConfDir     = "/etc/wireguard"
 )

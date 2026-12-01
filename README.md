@@ -171,7 +171,7 @@ RCI-вариант отправляется первым (аргументы у�
 - `data/server_private.key` — приватный ключ WireGuard-сервера
 - `data/.auth` — хеш пароля администратора
 - `data/.secret` — HMAC-секрет для токенов
-- `presets/dns-routes.json` — пресеты DNS-маршрутов
+- `presets/dns-routes.json` — пресеты DNS-маршрутов (каталог из [awg-manager](https://github.com/hoaxisr/awg-manager))
 - `/etc/wireguard/*` — все файлы конфигурации WireGuard
 - `/etc/amnezia/amneziawg/*.conf` — конфиги AmneziaWG интерфейсов
 
