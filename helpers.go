@@ -18,7 +18,7 @@ import (
 	"unicode"
 )
 
-const appVersion = "1.21.1"
+const appVersion = "1.21.2"
 
 const dataFile = "data/config.json"
 

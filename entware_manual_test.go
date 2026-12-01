@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -405,4 +410,221 @@ func TestManualBothStatus(t *testing.T) {
 	if state != "OK" {
 		t.Errorf("сентинел = %q, want OK", state)
 	}
+}
+
+// TestManualFuiUpload — механизм загрузки файлов веб-панели Keenetic
+// (страница «Внутреннее хранилище»): POST /rci/put {"filename","size"} →
+// порт, затем POST /fui multipart (port + Filedata). Проверяем на живом
+// роутере, что файл реально доехал (ENTWARE_TEST_FIRC=fui).
+func TestManualFuiUpload(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "fui" {
+		t.Skip("ENTWARE_TEST_FIRC != fui")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+
+	content := "ncmanager fui upload test\n"
+	// Путь в формате Keenetic FileSystem: <имяФС>:<путь>. "storage:" —
+	// внутреннее хранилище (тот же префикс, что у установки Entware).
+	remotePath := "storage:/nc-fui-test.txt"
+
+	// Снимок ФС: где монтируется storage, что с /opt и есть ли firc.
+	snap := fircExec(client, baseURL,
+		`echo "== mount"; /opt/bin/busybox mount | /opt/bin/busybox head -20; echo "== /opt"; /opt/bin/busybox ls -ld /opt 2>&1; echo "== firc"; /opt/bin/busybox ls /opt/etc/firc 2>&1; /opt/bin/busybox pidof fircd 2>&1; echo SNAP_DONE`)
+	t.Logf("снимок ФС:\n%s", snap)
+
+	// 1. Инициализация загрузки.
+	initBody, _ := json.Marshal(map[string]any{"filename": remotePath, "size": len(content)})
+	req, _ := http.NewRequest(http.MethodPost, strings.TrimRight(baseURL, "/")+"/rci/put", bytes.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("rci/put: %v", err)
+	}
+	initResp, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	t.Logf("rci/put: HTTP %d %s", resp.StatusCode, string(initResp))
+
+	var portVal struct {
+		Port struct {
+			Port string `json:"port"`
+		} `json:"port"`
+	}
+	if err := json.Unmarshal(initResp, &portVal); err != nil || portVal.Port.Port == "" {
+		t.Fatalf("нет port.port в ответе rci/put")
+	}
+
+	// 2. Собственная заливка файла.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("port", portVal.Port.Port)
+	fw, _ := mw.CreateFormFile("Filedata", filepath.Base(remotePath))
+	fw.Write([]byte(content))
+	mw.Close()
+
+	req2, _ := http.NewRequest(http.MethodPost, strings.TrimRight(baseURL, "/")+"/fui", &buf)
+	req2.Header.Set("Content-Type", mw.FormDataContentType())
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("fui: %v", err)
+	}
+	fuiResp, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	t.Logf("fui: HTTP %d %s", resp2.StatusCode, string(fuiResp))
+	if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
+		t.Fatalf("fui: не-2xx ответ")
+	}
+
+	// 3. continued-сессия: панель ждёт, пока GET /rci/put перестанет
+	// отдавать "continued" — без этого файл, видимо, не финализируется.
+	getURL := strings.TrimRight(baseURL, "/") + "/rci/put"
+	for i := 0; i < 15; i++ {
+		greq, _ := http.NewRequest(http.MethodGet, getURL, nil)
+		gresp, err := client.Do(greq)
+		if err != nil {
+			t.Fatalf("GET rci/put: %v", err)
+		}
+		gbody, _ := io.ReadAll(gresp.Body)
+		gresp.Body.Close()
+		t.Logf("GET rci/put #%d: %s", i, strings.Join(strings.Fields(string(gbody)), " "))
+		if !strings.Contains(string(gbody), "continued") {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+
+	// 4. Проверка на роутере: файл ищем по имени по всей ФС (путь загрузки
+	// — "storage:/...", его реальное место на диске покажет find).
+	found := ""
+	for i := 0; i < 8; i++ {
+		out := fircExec(client, baseURL,
+			`/opt/bin/busybox find / -name 'nc-fui-test.txt' -not -path '/proc/*' -not -path '/sys/*' 2>/dev/null | /opt/bin/busybox head -5; echo FIND_DONE`)
+		t.Logf("поиск по FS (попытка %d): %s", i, strings.Join(strings.Fields(out), " "))
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "/") {
+				found = line
+			}
+		}
+		if found != "" {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if found == "" {
+		t.Errorf("файл нигде не найден")
+	} else {
+		t.Logf("файл найден: %s", found)
+		out := fircExec(client, baseURL, fmt.Sprintf(`/opt/bin/busybox cat %s 2>/dev/null`, found))
+		if !strings.Contains(out, "fui upload test") {
+			t.Errorf("содержимое не совпало: %q", out)
+		}
+		fircExec(client, baseURL, fmt.Sprintf(`/opt/bin/busybox rm -f %s`, found))
+	}
+}
+
+// TestManualRouterIfaces — имена интерфейсов роутера из RCI (как их видит
+// firc) и ядра. Read-only.
+func TestManualRouterIfaces(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "ifaces2" {
+		t.Skip("ENTWARE_TEST_FIRC != ifaces2")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	ifaces, err := keeneticGetInterfaces(client, baseURL)
+	if err != nil {
+		t.Fatalf("interfaces: %v", err)
+	}
+	for name, desc := range ifaces {
+		t.Logf("RCI iface: %s (desc=%q)", name, desc)
+	}
+	out := fircExec(client, baseURL, `/opt/bin/busybox ls /sys/class/net | /opt/bin/busybox tr "\n" " "; echo; echo IF2_DONE`)
+	t.Logf("kernel: %s", strings.TrimSpace(out))
+
+	// Маппинг NDMS-имени в kernel-имя тем же запросом, что шлёт firc.
+	for _, ndms := range []string{"Wireguard0", "Wireguard1"} {
+		payload := map[string]any{"show": map[string]any{"interface": map[string]any{
+			"name": ndms, "details": "yes", "system-name": "yes",
+		}}}
+		body, status, err := keeneticRciPost(client, baseURL, payload)
+		if err != nil {
+			t.Fatalf("system-name %s: %v", ndms, err)
+		}
+		t.Logf("system-name %s: HTTP %d %s", ndms, status, strings.Join(strings.Fields(string(body)), " "))
+	}
+
+	// Что в дампе /rci/ для Wireguard0.
+	ifacesDump, err := keeneticGetInterfaces(client, baseURL)
+	if err != nil {
+		t.Fatalf("dump: %v", err)
+	}
+	for name, desc := range ifacesDump {
+		if strings.HasPrefix(name, "Wireguard") {
+			t.Logf("dump iface: %s desc=%q", name, desc)
+		}
+	}
+}
+
+// TestManualFircImport — полный импорт маршрутов «DNS маршрутизации» в firc
+// на живом роутере: groups.yaml → заливка → перезапуск → проверка
+// (ENTWARE_TEST_FIRC=import). Текущий groups.yaml сохраняется в .bak.
+func TestManualFircImport(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "import" {
+		t.Skip("ENTWARE_TEST_FIRC != import")
+	}
+	peer := *manualPeer(t)
+
+	fircImportSetStatus("running")
+	os.WriteFile(filepath.Join(logDir, fircImportLogFile),
+		[]byte("Запуск импорта (ручной тест)...\n"), 0644)
+	fircRunImportRoutes(peer)
+
+	stBytes, _ := os.ReadFile(filepath.Join(logDir, fircImportStatusFile))
+	logBytes, _ := os.ReadFile(filepath.Join(logDir, fircImportLogFile))
+	t.Logf("статус: %s\nжурнал:\n%s", strings.TrimSpace(string(stBytes)), string(logBytes))
+	if strings.TrimSpace(string(stBytes)) != "completed" {
+		t.Errorf("импорт не завершился")
+	}
+}
+
+// TestManualFircVerify — проверка результата импорта: размер groups.yaml,
+// начало файла, uptime демона (реально ли перезапустился) и check S99firc.
+func TestManualFircVerify(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "verify" {
+		t.Skip("ENTWARE_TEST_FIRC != verify")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	run := func(script string) string {
+		for i := 0; i < 5; i++ {
+			out := fircExec(client, baseURL, script)
+			if strings.Contains(out, "STEP_DONE") {
+				return out
+			}
+			time.Sleep(time.Second)
+		}
+		return "нет вывода"
+	}
+
+	t.Logf("демон:\n%s", run(
+		`/opt/bin/busybox pidof fircd; /opt/bin/busybox cat /proc/uptime; echo STEP_DONE`))
+	t.Logf("рестарт-лог:\n%s", run(
+		`/opt/bin/busybox cat /opt/var/firc-restart.done 2>&1; echo STEP_DONE`))
+	t.Logf("рестарт-лог (tail):\n%s", run(
+		`/opt/bin/busybox tail -3 /opt/var/firc-restart.log 2>&1; echo STEP_DONE`))
+	// Старт демона: mtime /proc/<pid> — момент запуска процесса. Если он
+	// свежий (минуты, а не сутки) — перезапуск реально прошёл.
+	t.Logf("старт демона:\n%s", run(
+		`P=$(/opt/bin/busybox pidof fircd | /opt/bin/busybox cut -d" " -f1); /opt/bin/busybox ls -ld /proc/$P 2>&1; /opt/bin/busybox date; echo STEP_DONE`))
+	t.Logf("размеры:\n%s", run(
+		`/opt/bin/busybox wc -c /opt/etc/firc/groups.yaml /opt/etc/firc/groups.yaml.bak 2>&1; echo STEP_DONE`))
 }

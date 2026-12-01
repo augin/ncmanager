@@ -133,6 +133,8 @@ func main() {
 	api.HandleFunc("/peers/firc-status/", withAuth(server.getPeerFircStatus))
 	api.HandleFunc("/firc/apply", withAuth(server.applyFirc))
 	api.HandleFunc("/firc/apply/status", withAuth(server.getFircApplyStatus))
+	api.HandleFunc("/firc/import-routes", withAuth(server.applyFircImportRoutes))
+	api.HandleFunc("/firc/import-routes/status", withAuth(server.getFircImportRoutesStatus))
 	api.HandleFunc("/dns/routes", withAuth(server.listDnsRoutes))
 	api.HandleFunc("/dns/routes/create", withAuth(server.createDnsRoute))
 	api.HandleFunc("/dns/routes/update", withAuth(server.updateDnsRoute))

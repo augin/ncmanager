@@ -543,6 +543,7 @@ function renderPeers(peers) {
      					<button onclick="configureDnsRouter('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px">Настроить DNS</button>
      					<button id="entwareBtn-${p.id}" onclick="installEntware('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px" disabled title="Проверка поддержки установки...">Установить Entware</button>
      					<button id="fircBtn-${p.id}" onclick="installFirc('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px" disabled title="Проверка поддержки установки...">Установить firc</button>
+     					<button id="fircRoutesBtn-${p.id}" onclick="importFircRoutes('${p.id}')" class="btn btn-outline-primary" style="margin-top:8px;margin-left:8px" disabled title="Проверка состояния firc...">Настроить маршрутизацию firc</button>
      				</div>
    				</div>
   			</td>
@@ -930,16 +931,31 @@ const fircStatusCache = new Map();
 
 function applyFircButton(id, st) {
 	const btn = document.getElementById('fircBtn-' + id);
-	if (!btn) return;
-	btn.disabled = !(st && st.supported && !st.installed);
-	if (!st) {
-		btn.title = 'Проверка поддержки установки...';
-	} else if (st.installed) {
-		btn.title = 'firc уже установлен';
-	} else if (st.supported) {
-		btn.title = 'Установить firc (пакет Entware из repo.hoaxisr.ru)';
-	} else {
-		btn.title = st.message || 'Entware не установлен';
+	if (btn) {
+		btn.disabled = !(st && st.supported && !st.installed);
+		if (!st) {
+			btn.title = 'Проверка поддержки установки...';
+		} else if (st.installed) {
+			btn.title = 'firc уже установлен';
+		} else if (st.supported) {
+			btn.title = 'Установить firc (пакет Entware из repo.hoaxisr.ru)';
+		} else {
+			btn.title = st.message || 'Entware не установлен';
+		}
+	}
+	// Кнопка импорта маршрутов: активна, только когда firc установлен.
+	const rbtn = document.getElementById('fircRoutesBtn-' + id);
+	if (rbtn) {
+		rbtn.disabled = !(st && st.supported && st.installed);
+		if (!st) {
+			rbtn.title = 'Проверка состояния firc...';
+		} else if (!st.supported) {
+			rbtn.title = st.message || 'Entware не установлен';
+		} else if (!st.installed) {
+			rbtn.title = 'Сначала установите firc';
+		} else {
+			rbtn.title = 'Импортировать маршруты со страницы «DNS маршрутизация» в groups.yaml firc';
+		}
 	}
 }
 
@@ -1515,6 +1531,81 @@ async function installEntware(id) {
 }
 
 // installFirc устанавливает пакет firc из Entware-репозитория repo.hoaxisr.ru.
+async function importFircRoutes(id) {
+	const routerDomain = document.getElementById('rd-' + id).value.trim();
+	const routerLogin = document.getElementById('rl-' + id).value.trim();
+	const routerPassword = document.getElementById('rp-' + id).value;
+	if (!routerDomain) return alert('Укажите домен/адрес роутера');
+	if (!routerLogin) return alert('Укажите логин');
+	if (!routerPassword) return alert('Укажите пароль');
+
+	if (!confirm('Импортировать маршруты со страницы «DNS маршрутизация» в firc?\n' +
+		'Текущий groups.yaml на роутере будет заменён (резервная копия: groups.yaml.bak),\n' +
+		'затем firc будет перезапущен.')) return;
+
+	await savePeerRouter(id, true);
+	_keeneticPeerId = id;
+
+	const log = document.getElementById('routerLog');
+	if (!log) return;
+	log.textContent = 'Настройка маршрутизации firc...\n';
+	log.scrollTop = log.scrollHeight;
+
+	const closeBtn = document.getElementById('routerCloseBtn');
+	if (closeBtn) closeBtn.style.display = 'none';
+	const dlBtn = document.getElementById('keeneticDownloadBtn');
+	if (dlBtn) dlBtn.style.display = 'none';
+
+	closeAllModals();
+	document.getElementById('routerModal').classList.add('show');
+	log.style.display = '';
+
+	try {
+		log.textContent += '📡 Подключение к ' + routerDomain + '...\n';
+		const startRes = await xhr('POST', '/firc/import-routes', { peerId: id });
+		if (!startRes.ok) {
+			log.textContent += '❌ Ошибка запуска: ' + (await startRes.text()) + '\n';
+			if (closeBtn) closeBtn.style.display = '';
+			if (dlBtn) dlBtn.style.display = '';
+			return;
+		}
+
+		let pollCount = 0;
+		const poll = setInterval(async () => {
+			pollCount++;
+			try {
+				const statusRes = await xhr('GET', '/firc/import-routes/status');
+				if (statusRes.ok) {
+					const data = await statusRes.json();
+					if (data.log) {
+						log.textContent = data.log;
+						log.scrollTop = log.scrollHeight;
+					}
+					if (data.status === 'completed' || data.status === 'failed') {
+						clearInterval(poll);
+						if (closeBtn) closeBtn.style.display = '';
+						if (dlBtn) dlBtn.style.display = '';
+						fircStatusCache.delete(id);
+						await loadFircStatus(id, true);
+					}
+				}
+			} catch (e) {
+				console.error('firc import poll error:', e);
+			}
+			// Импорт пишет файл и перезапускает демон — поллинг на 5 минут.
+			if (pollCount > 600) {
+				clearInterval(poll);
+				if (closeBtn) closeBtn.style.display = '';
+				if (dlBtn) dlBtn.style.display = '';
+			}
+		}, 500);
+	} catch (e) {
+		log.textContent += '❌ Ошибка: ' + e.message + '\n';
+		if (closeBtn) closeBtn.style.display = '';
+		if (dlBtn) dlBtn.style.display = '';
+	}
+}
+
 async function installFirc(id) {
 	const routerDomain = document.getElementById('rd-' + id).value.trim();
 	const routerLogin = document.getElementById('rl-' + id).value.trim();
