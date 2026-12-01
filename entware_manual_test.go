@@ -628,3 +628,140 @@ func TestManualFircVerify(t *testing.T) {
 	t.Logf("размеры:\n%s", run(
 		`/opt/bin/busybox wc -c /opt/etc/firc/groups.yaml /opt/etc/firc/groups.yaml.bak 2>&1; echo STEP_DONE`))
 }
+
+// TestManualBusyboxBase64 — есть ли base64 в busybox (нужен запасному
+// пути записи файла). Read-only.
+func TestManualBusyboxBase64(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "b64" {
+		t.Skip("ENTWARE_TEST_FIRC != b64")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	out := fircExec(client, baseURL,
+		`echo -n 'dGVzdA==' | /opt/bin/busybox base64 -d; echo; /opt/bin/busybox base64 --help 2>&1 | /opt/bin/busybox head -1; echo B64_DONE`)
+	t.Logf("base64: %s", strings.TrimSpace(out))
+	if !strings.Contains(out, "test") {
+		t.Errorf("busybox base64 не работает")
+	}
+}
+
+// TestManualFircStorageMap — карта хранилищ роутера: куда указывает
+// storage:, где лежит /opt и groups.yaml. Read-only (ENTWARE_TEST_FIRC=map).
+func TestManualFircStorageMap(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "map" {
+		t.Skip("ENTWARE_TEST_FIRC != map")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	run := func(script string) string {
+		for i := 0; i < 5; i++ {
+			out := fircExec(client, baseURL, script)
+			if strings.Contains(out, "MAP_DONE") {
+				return out
+			}
+			time.Sleep(time.Second)
+		}
+		return "нет вывода"
+	}
+	// Монтирования: где какие ФС, включая флешку Entware.
+	t.Logf("mounts:\n%s", run(
+		`/opt/bin/busybox mount | /opt/bin/busybox grep -E "opt|storage|sd|usb|mmc|mnt" ; echo MAP_DONE`))
+	// /opt: симлинк или каталог, куда ведёт.
+	t.Logf("opt:\n%s", run(
+		`/opt/bin/busybox ls -ld /opt /opt/etc /opt/etc/firc 2>&1; echo MAP_DONE`))
+	// Группы: текущий и есть ли бэкап после неудачного импорта.
+	t.Logf("groups.yaml:\n%s", run(
+		`/opt/bin/busybox wc -c /opt/etc/firc/groups.yaml* 2>&1; /opt/bin/busybox head -3 /opt/etc/firc/groups.yaml 2>&1; echo MAP_DONE`))
+	// Временные файлы прошлых попыток (если fui что-то писал).
+	t.Logf("tmp:\n%s", run(
+		`/opt/bin/busybox ls -la /opt/ /opt/var/ 2>&1 | /opt/bin/busybox grep -E "nc-firc|groups|^total|:$" | /opt/bin/busybox head -12; echo MAP_DONE`))
+}
+
+// TestManualFircPlace — проверка размещения: заливка fui в КОРНЕ storage: и
+// поиск файла на диске (ENTWARE_TEST_FIRC=place).
+func TestManualFircPlace(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "place" {
+		t.Skip("ENTWARE_TEST_FIRC != place")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+
+	content := []byte("placement test\n")
+	fsPath := fmt.Sprintf("storage:/nc-place-%d.tmp", time.Now().UnixNano())
+	if err := fircUploadFile(client, baseURL, fsPath, content); err != nil {
+		t.Fatalf("заливка в корень storage:: %v", err)
+	}
+	t.Logf("заливка в %s — ок", fsPath)
+
+	name := fsPath[strings.LastIndex(fsPath, "/")+1:]
+	// Где лежит: кандидаты + find.
+	out := fircExec(client, baseURL, fmt.Sprintf(
+		`P=""; for d in /storage /opt /mnt /tmp/mnt/*; do [ -f "$d/%s" ] && P="$d/%s" && break; done; `+
+			`[ -z "$P" ] && P=$(/opt/bin/busybox find / -name '%s' 2>/dev/null | /opt/bin/busybox head -1); `+
+			`echo "FOUND=$P"; echo PLACE_DONE`, name, name, name))
+	t.Logf("поиск:\n%s", out)
+
+	// Уборка в обоих местах.
+	fircExec(client, baseURL, fmt.Sprintf(
+		`/opt/bin/busybox rm -f /storage/%s /opt/%s; echo CLEANED`, name, name))
+	if !strings.Contains(out, "FOUND=/") || strings.Contains(out, "FOUND=\n") {
+		t.Errorf("файл не найден после заливки в корень storage:")
+	}
+}
+
+// TestManualFircDiskUpload — читает disk из узла opkg и пробует заливку fui
+// в это хранилище (ENTWARE_TEST_FIRC=disk): подтверждение, что prefix из
+// disk указывает на /opt.
+func TestManualFircDiskUpload(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_FIRC") != "disk" {
+		t.Skip("ENTWARE_TEST_FIRC != disk")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+
+	// 1. Хранилище Entware — те же данные, что при проверке установки.
+	cfgBody, err := entwareFetchState(client, baseURL)
+	if err != nil {
+		t.Fatalf("opkg state: %v", err)
+	}
+	disk := cfgField(jsonParse(cfgBody), "disk", "disk")
+	t.Logf("узел opkg: %s", strings.Join(strings.Fields(string(cfgBody)), " "))
+	t.Logf("disk = %q", disk)
+	if disk == "" {
+		t.Fatalf("disk пуст")
+	}
+
+	// 2. Заливка тестового файла в это хранилище.
+	name := fmt.Sprintf("nc-disk-%d.tmp", time.Now().UnixNano())
+	fsPath := disk
+	if !strings.HasSuffix(fsPath, "/") {
+		fsPath += "/"
+	}
+	fsPath += name
+	if err := fircUploadFile(client, baseURL, fsPath, []byte("disk upload test\n")); err != nil {
+		t.Fatalf("заливка в %s: %v", fsPath, err)
+	}
+	t.Logf("заливка в %s — ок", fsPath)
+
+	// 3. Где лёг файл: /opt — это корень хранилища Entware.
+	out := fircExec(client, baseURL, fmt.Sprintf(
+		`if [ -f /opt/%s ]; then echo AT=/opt/%s; else P=$(/opt/bin/busybox find /storage /opt /mnt -name '%s' 2>/dev/null | /opt/bin/busybox head -1); echo "AT=$P"; fi; echo DISK_DONE`,
+		name, name, name))
+	t.Logf("поиск:\n%s", out)
+	fircExec(client, baseURL, fmt.Sprintf(`/opt/bin/busybox rm -f /opt/%s /storage/%s; echo CLEANED`, name, name))
+	if !strings.Contains(out, "AT=/opt/") {
+		t.Errorf("файл не лёг в /opt — prefix %q не указывает на хранилище Entware", disk)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -203,5 +204,105 @@ func TestFircResolveIface(t *testing.T) {
 	// Имя задано, но такого интерфейса нет — понятная ошибка.
 	if _, _, err := fircResolveIface(srv.Client(), srv.URL, &Peer{RouterIfName: "Wireguard9"}); err == nil {
 		t.Errorf("ожидали ошибку для несуществующего интерфейса")
+	}
+}
+
+// TestFircGroupsTarget: путь groups.yaml собирается из disk узла opkg —
+// подставляется хранилище, где реально смонтирован Entware.
+func TestFircGroupsTarget(t *testing.T) {
+	cases := map[string]string{
+		"OPKG:/":    "OPKG:/etc/firc/groups.yaml",
+		"storage:/": "storage:/etc/firc/groups.yaml",
+		"storage:":  "storage:/etc/firc/groups.yaml",
+		"OPKG:":     "OPKG:/etc/firc/groups.yaml",
+		" usb0:/ ":  "usb0:/etc/firc/groups.yaml",
+	}
+	for disk, want := range cases {
+		if got := fircGroupsTarget(disk); got != want {
+			t.Errorf("fircGroupsTarget(%q) = %q, want %q", disk, got, want)
+		}
+	}
+}
+
+// TestFircWriteFileB64: файл пишется чанками через RCI exec, первый чанк
+// усекает файл (>>), остальные дозаписывают; содержимое складывается
+// обратно без искажений.
+func TestFircWriteFileB64(t *testing.T) {
+	content := []byte(strings.Repeat("groups.yaml payload ", 500)) // ~10 КБ → 2 чанка
+	var written []byte
+	var redirects []string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rci/", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Exec struct {
+				Arg2 string `json:"arg2"`
+			} `json:"exec"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("разбор exec: %v", err)
+			return
+		}
+		script := req.Exec.Arg2
+		// echo '<base64>' | busybox base64 -d <redirect> <path>
+		const prefix = "echo '"
+		const mid = "' | /opt/bin/busybox base64 -d "
+		i := strings.Index(script, prefix)
+		j := strings.Index(script, mid)
+		if i < 0 || j < 0 {
+			t.Errorf("неожиданный скрипт: %.80s", script)
+			return
+		}
+		enc := script[i+len(prefix) : j]
+		rest := script[j+len(mid):]
+		redirect := strings.Fields(rest)[0]
+		redirects = append(redirects, redirect)
+		decoded, err := base64.StdEncoding.DecodeString(enc)
+		if err != nil {
+			t.Errorf("base64: %v", err)
+			return
+		}
+		if redirect == ">" {
+			written = decoded
+		} else {
+			written = append(written, decoded...)
+		}
+		fmt.Fprint(w, `{"exec":{"message":[""]}}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	if err := fircWriteFileB64(srv.Client(), srv.URL, "/opt/etc/firc/groups.yaml", content); err != nil {
+		t.Fatalf("запись: %v", err)
+	}
+	if len(redirects) < 2 {
+		t.Fatalf("чанков = %d, хотели минимум 2", len(redirects))
+	}
+	if redirects[0] != ">" {
+		t.Errorf("первый чанк: %q, want > (усечение)", redirects[0])
+	}
+	for i, r := range redirects[1:] {
+		if r != ">>" {
+			t.Errorf("чанк %d: %q, want >>", i+1, r)
+		}
+	}
+	if string(written) != string(content) {
+		t.Errorf("записано %d байт, want %d", len(written), len(content))
+	}
+}
+
+// TestFircWriteFileB64Error: ошибка exec возвращает ошибку, а не молча
+// пишет битый файл.
+func TestFircWriteFileB64Error(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rci/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"exec":{"message":["sh: busybox: not found"]}}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	if err := fircWriteFileB64(srv.Client(), srv.URL, "/opt/x", []byte("data")); err == nil {
+		t.Errorf("ожидали ошибку при неудачном exec")
 	}
 }

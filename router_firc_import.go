@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/md5"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,17 +18,18 @@ import (
 )
 
 // Импорт правил со страницы «DNS маршрутизация» в firc: из маршрутов
-// генерируется groups.yaml, заливается на роутер механизмом загрузки файлов
+// генерируется groups.yaml и заливается на роутер механизмом загрузки файлов
 // веб-панели Keenetic (POST /rci/put + POST /fui — тот же путь, что у
-// страницы «Внутреннее хранилище»; корень "storage:" = /opt), затем демон
-// перезапускается: /opt/etc/init.d/S99firc restart.
+// страницы «Внутреннее хранилище») в хранилище Entware: его имя берётся из
+// значения disk узла opkg (storage:/, OPKG:/, … — корень хранилища всегда
+// /opt). Затем демон перезапускается: /opt/etc/init.d/S99firc restart.
+// Если заливка не удалась — файл пишется через RCI exec (base64-чанки).
 const (
 	fircImportStatusFile = "firc-import.status"
 	fircImportLogFile    = "firc-import.log"
 
-	// fircGroupsFile — groups.yaml в обозначении файловой системы Keenetic
-	// (куда идёт заливка) и его POSIX-путь на роутере.
-	fircGroupsFile      = "storage:/etc/firc/groups.yaml"
+	// fircGroupsPosixPath — POSIX-путь groups.yaml на роутере (корень
+	// хранилища Entware — /opt, независимо от того, где оно смонтировано).
 	fircGroupsPosixPath = "/opt/etc/firc/groups.yaml"
 
 	// fircConfigVersion — версия формата groups.yaml (как в примере пакета).
@@ -286,6 +288,46 @@ func fircUploadFile(httpClient *http.Client, baseURL, fsPath string, content []b
 	return fmt.Errorf("файл не скопировался за %s", time.Duration(20)*time.Second)
 }
 
+// fircGroupsTarget — путь groups.yaml в обозначении хранилищ Keenetic:
+// значение disk из узла opkg (storage:/, OPKG:/, …) плюс путь внутри него.
+// Корень этого хранилища — /opt, где установлен Entware: на роутере с
+// Entware на флешке disk = "OPKG:/", на роутере с Entware во внутренней
+// памяти — "storage:/". Без подстановки заливка уходит в чужое хранилище.
+func fircGroupsTarget(disk string) string {
+	return strings.TrimRight(strings.TrimSpace(disk), "/") + "/etc/firc/groups.yaml"
+}
+
+// fircVerifyGroupsSize сверяет размер groups.yaml на роутере с ожидаемым.
+func fircVerifyGroupsSize(httpClient *http.Client, baseURL, want string) bool {
+	out := fircExec(httpClient, baseURL,
+		fmt.Sprintf(`/opt/bin/busybox wc -c < %s 2>/dev/null || echo MISSING`, fircGroupsPosixPath))
+	return strings.TrimSpace(out) == want
+}
+
+// fircWriteFileB64 записывает файл на роутер через RCI exec: содержимое
+// base64-кодируется и пишется чанками (первый чанк усекает файл). Работает
+// независимо от файловой системы — запасной путь, когда заливка fui не
+// удалась. Сверка размера — у вызывающего кода.
+func fircWriteFileB64(httpClient *http.Client, baseURL, posixPath string, content []byte) error {
+	enc := base64.StdEncoding.EncodeToString(content)
+	const chunk = 8192 // символов base64 на один RCI exec
+	for i := 0; i < len(enc); i += chunk {
+		end := i + chunk
+		if end > len(enc) {
+			end = len(enc)
+		}
+		redirect := ">>"
+		if i == 0 {
+			redirect = ">" // первый чанк усекает файл
+		}
+		script := fmt.Sprintf(`echo '%s' | /opt/bin/busybox base64 -d %s %s`, enc[i:end], redirect, posixPath)
+		if out := fircExec(httpClient, baseURL, script); strings.Contains(out, "error") || strings.Contains(out, "not found") {
+			return fmt.Errorf("чанк %d: %s", i/chunk, strings.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
 // fircRunImportRoutes — импорт маршрутов «DNS маршрутизации» в firc:
 // groups.yaml → заливка → перезапуск → проверка.
 func fircRunImportRoutes(peer Peer) {
@@ -347,23 +389,53 @@ func fircRunImportRoutes(peer Peer) {
 		fircImportAppendLog("💾 Старый groups.yaml сохранён: " + fircGroupsPosixPath + ".bak\n")
 	}
 
-	// Заливка нового файла (rci/put + fui).
-	fircImportAppendLog(fmt.Sprintf("📤 Загрузка groups.yaml (%d КБ)...\n", len(yaml)/1024+1))
-	if err := fircUploadFile(cmd, baseURL, fircGroupsFile, []byte(yaml)); err != nil {
-		fail("❌ не удалось загрузить groups.yaml: " + err.Error() + "\n")
-		return
+	// Хранилище Entware: значение disk из узла opkg — те же данные, что
+	// получаем при проверке установки Entware. Корень этого хранилища
+	// (/opt) и содержит groups.yaml.
+	disk := ""
+	if cfgBody, derr := entwareFetchState(cmd, baseURL); derr == nil {
+		disk = cfgField(jsonParse(cfgBody), "disk", "disk")
+	}
+	content := []byte(yaml)
+	want := fmt.Sprintf("%d", len(content))
+	target := ""
+	if disk != "" {
+		target = fircGroupsTarget(disk)
+		fircImportAppendLog("💾 Хранилище Entware: " + disk + " → " + target + "\n")
+	} else {
+		fircImportAppendLog("⚠️ disk не задан — запись через RCI exec\n")
 	}
 
-	// Сверка размера: файл должен доехать целиком.
-	out = fircExec(cmd, baseURL,
-		fmt.Sprintf(`/opt/bin/busybox wc -c < %s 2>/dev/null || echo MISSING`, fircGroupsPosixPath))
-	got := strings.TrimSpace(out)
-	want := fmt.Sprintf("%d", len(yaml))
-	if got != want {
-		fail(fmt.Sprintf("❌ groups.yaml записан не полностью: %s байт вместо %s\n", got, want))
-		return
+	// Заливка нового файла (rci/put + fui) в хранилище Entware.
+	fircImportAppendLog(fmt.Sprintf("📤 Загрузка groups.yaml (%d КБ)...\n", len(content)/1024+1))
+	placed := false
+	if target != "" {
+		if err := fircUploadFile(cmd, baseURL, target, content); err != nil {
+			fircImportAppendLog("⚠️ заливка fui не удалась: " + err.Error() + "\n")
+		} else if fircVerifyGroupsSize(cmd, baseURL, want) {
+			placed = true
+			fircImportAppendLog("   ↳ файл записан: " + want + " байт\n")
+		} else {
+			fircImportAppendLog("⚠️ файл записан не полностью\n")
+		}
 	}
-	fircImportAppendLog("   ↳ файл записан: " + want + " байт\n")
+	if !placed {
+		// Запасной путь: запись через RCI exec (base64-чанки) — работает
+		// независимо от файловой системы и её имени.
+		fircImportAppendLog("🔁 Запасной путь: запись через RCI exec (base64)...\n")
+		if err := fircWriteFileB64(cmd, baseURL, fircGroupsPosixPath, content); err != nil {
+			fail("❌ не удалось записать groups.yaml: " + err.Error() + "\n")
+			return
+		}
+		if !fircVerifyGroupsSize(cmd, baseURL, want) {
+			out := fircExec(cmd, baseURL,
+				fmt.Sprintf(`/opt/bin/busybox wc -c < %s 2>/dev/null || echo MISSING`, fircGroupsPosixPath))
+			fail(fmt.Sprintf("❌ groups.yaml записан не полностью: %s байт вместо %s\n",
+				strings.TrimSpace(out), want))
+			return
+		}
+		fircImportAppendLog("   ↳ файл записан: " + want + " байт (через exec)\n")
+	}
 
 	// Перезапуск демона (в фоне — S99firc ждёт готовности демона).
 	fircImportAppendLog("🔄 Перезапуск firc (/opt/etc/init.d/S99firc restart)...\n")
