@@ -529,7 +529,7 @@ function renderPeers(peers) {
 					<div class="grid-form">
 						<div id="router-creds-${p.id}" style="display:${p.vpnOnly ? 'none' : 'contents'}">
 						<label>Домен<input id="rd-${p.id}" value="${escapeHtml(p.routerDomain || '')}" placeholder="router.local"></label>
-						<label>Логин<input id="rl-${p.id}" value="${escapeHtml(p.routerLogin || '')}" placeholder="admin"></label>
+						<label>Логин<input id="rl-${p.id}" value="${escapeHtml(p.routerLogin || 'admin')}" placeholder="admin"></label>
   <label>Пароль<span class="pwd-wrap"><input type='${isExpanded ? 'password' : 'hidden'}' id='rp-${p.id}' value='${escapeHtml(p.routerPassword || '')}' placeholder='••••••'><button type='button' class='pwd-toggle' onclick="togglePwd('rp-${p.id}', this)" title="Показать/скрыть">👁</button></span></label>
   						</div>
   						<p id="routerStatus-${p.id}" style="grid-column:1/-1;color:#059669;font-size:0.85rem"></p>
