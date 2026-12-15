@@ -97,10 +97,13 @@ jobs:
         run: |
           dpkg-deb --build pkg ${{ env.PACKAGE_NAME }}_${{ steps.version.outputs.clean }}_${{ env.ARCH }}.deb
 
-      - name: Create Draft Release
+      # Релиз публикуется сразу: публичная страница релиза и APT-репозиторий
+      # (publish-apt.yml слушает release: published). Черновик требовал ручной
+      # публикации и из-за этого релизы не появлялись в репозитории.
+      - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: false
           prerelease: false
           files: ${{ env.PACKAGE_NAME }}_${{ steps.version.outputs.clean }}_${{ env.ARCH }}.deb
         env:
