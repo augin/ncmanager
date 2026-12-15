@@ -7,6 +7,10 @@ on:
 
 permissions:
   contents: write
+  # Для явного запуска publish-apt.yml (workflow_dispatch) после создания
+  # релиза: событие release: published от GITHUB_TOKEN не триггерит
+  # другие workflow — ограничение GitHub.
+  actions: write
 
 jobs:
   build-deb:
@@ -97,15 +101,23 @@ jobs:
         run: |
           dpkg-deb --build pkg ${{ env.PACKAGE_NAME }}_${{ steps.version.outputs.clean }}_${{ env.ARCH }}.deb
 
-      # Релиз публикуется сразу: публичная страница релиза и APT-репозиторий
-      # (publish-apt.yml слушает release: published). Черновик требовал ручной
-      # публикации и из-за этого релизы не появлялись в репозитории.
+      # Релиз публикуется сразу: публичная страница релиза и APT-репозиторий.
+      # Черновик требовал ручной публикации и из-за этого релизы не
+      # появлялись в репозитории.
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           draft: false
           prerelease: false
           files: ${{ env.PACKAGE_NAME }}_${{ steps.version.outputs.clean }}_${{ env.ARCH }}.deb
+
+      # APT-публикация: событие release: published от GITHUB_TOKEN не
+      # запускает другие workflow (ограничение GitHub), поэтому
+      # publish-apt.yml дёргается явно — workflow_dispatch исключение.
+      - name: Publish to APT
+        run: gh workflow run publish-apt.yml --repo "${GITHUB_REPOSITORY}" -f tag="${GITHUB_REF_NAME}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
