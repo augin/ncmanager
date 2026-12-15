@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -763,5 +764,200 @@ func TestManualFircDiskUpload(t *testing.T) {
 	fircExec(client, baseURL, fmt.Sprintf(`/opt/bin/busybox rm -f /opt/%s /storage/%s; echo CLEANED`, name, name))
 	if !strings.Contains(out, "AT=/opt/") {
 		t.Errorf("файл не лёг в /opt — prefix %q не указывает на хранилище Entware", disk)
+	}
+}
+
+// TestManualFircStateOnly — только проверка состояния firc для пира (то,
+// что делает кнопка «Установить firc»): read-only, без изменений.
+func TestManualFircStateOnly(t *testing.T) {
+	peer := manualPeer(t)
+	st := probeFircState(peer)
+	t.Logf("state: supported=%v installed=%v message=%q", st.Supported, st.Installed, st.Message)
+	if !st.Supported {
+		t.Logf("кнопка будет неактивна: %q", st.Message)
+	}
+}
+
+// TestManualEntwareDiag — почему проверка Entware отрицает очевидное:
+// конфиг узла opkg, наличие файлов /opt и вывод самой проверки.
+func TestManualEntwareDiag(t *testing.T) {
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+
+	// 1. Конфиг opkg — что видит проверка установки.
+	if cfgBody, err := entwareFetchState(client, baseURL); err != nil {
+		t.Logf("opkg state: ошибка %v", err)
+	} else {
+		t.Logf("узел opkg: %s", strings.Join(strings.Fields(string(cfgBody)), " "))
+		t.Logf("disk=%q initrc=%q", cfgField(jsonParse(cfgBody), "disk", "disk"), cfgField(jsonParse(cfgBody), "initrc", "path"))
+	}
+
+	// 2. Сама проверка файлов — с полным выводом.
+	script := `[ -x /opt/etc/init.d/rc.unslung ] && [ -x /opt/bin/busybox ] && echo ENTWARE_PRESENT`
+	out, ran := entwareExecRCI(client, baseURL, "/bin/sh", script)
+	t.Logf("entwarePresentOnDisk: ran=%v out=%q", ran, out)
+
+	// 3. Что реально лежит в /opt (детально).
+	run := func(script string) string {
+		for i := 0; i < 5; i++ {
+			out := fircExec(client, baseURL, script)
+			if strings.Contains(out, "DIAG_DONE") {
+				return out
+			}
+			time.Sleep(time.Second)
+		}
+		return "нет вывода"
+	}
+	t.Logf("файлы:\n%s", run(
+		`/opt/bin/busybox ls -l /opt/etc/init.d/rc.unslung /opt/bin/busybox 2>&1; `+
+			`/opt/bin/busybox test -x /opt/etc/init.d/rc.unslung && echo "rc.unslung: X-OK" || echo "rc.unslung: NOT-X"; `+
+			`/opt/bin/busybox test -x /opt/bin/busybox && echo "busybox: X-OK" || echo "busybox: NOT-X"; `+
+			`echo DIAG_DONE`))
+}
+
+// rawExec — произвольный RCI exec без обёртки sh (path + аргументы).
+func rawExec(client *http.Client, baseURL, path string, args ...string) string {
+	exec := map[string]any{"path": path}
+	for i, a := range args {
+		exec[fmt.Sprintf("arg%d", i+1)] = a
+	}
+	body, status, err := rciPostTo(client, baseURL, "", map[string]any{"exec": exec})
+	if err != nil {
+		return fmt.Sprintf("ошибка: %v", err)
+	}
+	if status != http.StatusOK {
+		return fmt.Sprintf("HTTP %d: %s", status, responseSnippet(body))
+	}
+	if msg := execMessage(body); msg != "" {
+		return msg
+	}
+	return responseSnippet(body)
+}
+
+// TestManualExecProbe — какие exec-пути работают на роутере: сами программы,
+// разные шеллы, существование /opt/bin/sh. Read-only.
+func TestManualExecProbe(t *testing.T) {
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+
+	probes := []struct {
+		label string
+		path  string
+		args  []string
+	}{
+		{"ls /bin/sh", "/bin/ls", []string{"-la", "/bin/sh"}},
+		{"ls /opt/bin/sh", "/bin/ls", []string{"-la", "/opt/bin/sh"}},
+		{"ls /opt/bin", "/bin/ls", []string{"-la", "/opt/bin"}},
+		{"ls /opt/etc/init.d", "/bin/ls", []string{"-la", "/opt/etc/init.d"}},
+		{"busybox echo", "/bin/busybox", []string{"echo", "BB_OK"}},
+		{"opt-busybox echo", "/opt/bin/busybox", []string{"echo", "OPTBB_OK"}},
+		{"sh -c echo", "/bin/sh", []string{"-c", "echo SH_OK"}},
+		{"bare sh", "sh", []string{"-c", "echo BARE_OK"}},
+		{"opt sh -c", "/opt/bin/sh", []string{"-c", "echo OPTSH_OK"}},
+	}
+	for _, p := range probes {
+		out := strings.TrimSpace(rawExec(client, baseURL, p.path, p.args...))
+		out = strings.Join(strings.Fields(out), " ")
+		if len(out) > 160 {
+			out = out[:160] + "…"
+		}
+		t.Logf("%-18s → %s", p.label, out)
+	}
+}
+
+// TestManualComponentsList — список компонентов роутера: id, RU-описание,
+// установлен ли. Нужен, чтобы подобрать идентификаторы для кнопки
+// «Настроить компоненты». Read-only.
+func TestManualComponentsList(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_COMPONENTS") != "1" {
+		t.Skip("ENTWARE_TEST_COMPONENTS != 1")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	body, _, err := keeneticRciPost(client, baseURL, map[string]any{
+		"components": map[string]any{"list": map[string]any{}},
+	})
+	if err != nil {
+		t.Fatalf("components list: %v", err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	comps, _ := resp["components"].(map[string]any)
+	list, _ := comps["list"].(map[string]any)
+	dict, _ := list["component"].(map[string]any)
+	if dict == nil {
+		t.Fatalf("нет component в ответе: %s", responseSnippet(body))
+	}
+	keys := make([]string, 0, len(dict))
+	for k := range dict {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		m, _ := dict[name].(map[string]any)
+		if m == nil {
+			continue
+		}
+		ru := ""
+		if d, ok := m["description"].(map[string]any); ok {
+			for _, lang := range []string{"RU", "EN"} {
+				if s, ok := d[lang].(string); ok && s != "" {
+					ru = s
+					break
+				}
+			}
+		}
+		inst := ""
+		for _, k := range []string{"installed", "state", "status"} {
+			if v, ok := m[k]; ok {
+				inst = fmt.Sprintf("%v", v)
+				break
+			}
+		}
+		t.Logf("%-24s installed=%-6s %s", name, inst, ru)
+	}
+
+	// План установки кнопки «Настроить компоненты» — read-only.
+	compInfos, err := keeneticGetComponents(client, baseURL)
+	if err != nil {
+		t.Fatalf("components: %v", err)
+	}
+	toInstall, msgs := planComponents(compInfos)
+	for _, m := range msgs {
+		t.Logf("план: %s", m)
+	}
+	t.Logf("план: к установке: %v", toInstall)
+}
+
+// TestManualComponentsApply — реальный прогон кнопки «Настроить
+// компоненты» (ENTWARE_TEST_COMPONENTS=apply): план, пакетная установка,
+// ожидание перезагрузки роутера и проверка. Роутер перезагружается!
+func TestManualComponentsApply(t *testing.T) {
+	if os.Getenv("ENTWARE_TEST_COMPONENTS") != "apply" {
+		t.Skip("ENTWARE_TEST_COMPONENTS != apply")
+	}
+	peer := manualPeer(t)
+	client, baseURL, err := routerSession(peer)
+	if err != nil {
+		t.Fatalf("подключение: %v", err)
+	}
+	res := configureRouterComponents(client, baseURL, peer, "", "", 0, "")
+	t.Logf("status=%s", res.Status)
+	for _, m := range res.Messages {
+		t.Logf("%s", m)
+	}
+	if res.Status != "ok" {
+		t.Fatalf("настройка компонентов не удалась")
 	}
 }

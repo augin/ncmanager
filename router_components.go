@@ -38,12 +38,60 @@ func findComponent(components map[string]ComponentInfo, target string) (Componen
 	return ComponentInfo{}, false
 }
 
+// planComponents сверяет каталог компонентов роутера с набором, который
+// ставит кнопка «Настроить компоненты», и возвращает список к установке
+// и сообщения для журнала.
+//
+// Основные компоненты (wireguard, dns-tls) ставятся всегда, даже если
+// каталог их не отдаёт — как было раньше. Компоненты OPKG (opkg —
+// «Поддержка открытых пакетов», нужен кнопке «Установить Entware»;
+// kmod-модули Netfilter/Xtables/fs/Traffic Control — для netfilter-правил
+// firc) ставятся только при наличии в каталоге прошивки: на прошивке без
+// них установка по имени падает и переводит всю операцию в ошибку.
+func planComponents(components map[string]ComponentInfo) (toInstall []string, msgs []string) {
+	targets := []string{"wireguard", "dns-tls"}
+	opkgTargets := []string{
+		"opkg",                       // Поддержка открытых пакетов
+		"opkg-kmod-netfilter",        // Модули ядра подсистемы Netfilter
+		"opkg-kmod-netfilter-addons", // Пакет расширения Xtables-addons для Netfilter
+		"opkg-kmod-fs",               // Модули ядра для поддержки файловых систем
+		"opkg-kmod-tc",               // Модули ядра подсистемы Traffic Control
+	}
+
+	check := func(target string, onlyIfAvailable bool) {
+		info, found := findComponent(components, target)
+		if found && info.Installed {
+			desc := info.Description
+			if desc == "" {
+				desc = info.Name
+			}
+			msgs = append(msgs, fmt.Sprintf("✅ Компонент %s (%s) уже установлен", info.Name, desc))
+			return
+		}
+		if onlyIfAvailable && !found {
+			msgs = append(msgs, fmt.Sprintf("⏭️ Компонент %s недоступен в прошивке — пропуск", target))
+			return
+		}
+		toInstall = append(toInstall, target)
+		if found {
+			msgs = append(msgs, fmt.Sprintf("⚠️ Компонент %s найден, но не установлен", info.Name))
+		} else {
+			msgs = append(msgs, fmt.Sprintf("⚠️ Компонент %s не найден — установка по имени", target))
+		}
+	}
+	for _, target := range targets {
+		check(target, false)
+	}
+	for _, target := range opkgTargets {
+		check(target, true)
+	}
+	return toInstall, msgs
+}
+
 func configureRouterComponents(httpClient *http.Client, baseURL string, peer *Peer, serverPub, serverEndpoint string, serverPort int, wanInterface string) componentResult {
 	result := componentResult{Peer: peer.Name, Status: "ok", Messages: []string{}}
 
 	componentsAppendLog("=== Настройка компонентов ===\n")
-
-	targets := []string{"wireguard", "dns-tls"}
 
 	componentsAppendLog("🔎 Проверка доступных компонентов...\n")
 	components, err := keeneticGetComponents(httpClient, baseURL)
@@ -55,25 +103,10 @@ func configureRouterComponents(httpClient *http.Client, baseURL string, peer *Pe
 		return result
 	}
 
-	var toInstall []string
-	for _, target := range targets {
-		info, found := findComponent(components, target)
-		if found && info.Installed {
-			desc := info.Description
-			if desc == "" {
-				desc = info.Name
-			}
-			msg := fmt.Sprintf("✅ Компонент %s (%s) уже установлен", info.Name, desc)
-			componentsAppendLog(msg + "\n")
-			result.Messages = append(result.Messages, msg)
-		} else {
-			toInstall = append(toInstall, target)
-			if found {
-				componentsAppendLog(fmt.Sprintf("⚠️ Компонент %s найден, но не установлен\n", info.Name))
-			} else {
-				componentsAppendLog(fmt.Sprintf("⚠️ Компонент %s не найден — установка по имени\n", target))
-			}
-		}
+	toInstall, msgs := planComponents(components)
+	for _, msg := range msgs {
+		componentsAppendLog(msg + "\n")
+		result.Messages = append(result.Messages, msg)
 	}
 
 	if len(toInstall) == 0 {
