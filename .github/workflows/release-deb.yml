@@ -118,8 +118,6 @@ jobs:
         run: gh workflow run publish-apt.yml --repo "${GITHUB_REPOSITORY}" -f tag="${GITHUB_REF_NAME}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cleanup
         if: always()
