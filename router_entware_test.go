@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -531,5 +533,108 @@ func TestEntwareCancelHandlerIdle(t *testing.T) {
 	}
 	if resp["status"] != "idle" {
 		t.Errorf("status = %q, want idle", resp["status"])
+	}
+}
+
+// TestResetDiskEntwareSequence: перед установкой Entware идут NDMS-команды
+// через RCI parse: no opkg disk → дождаться снятия disk → no system mount
+// storage: → erase storage:.
+func TestResetDiskEntwareSequence(t *testing.T) {
+	oldDir := entwareLogDir
+	entwareLogDir = t.TempDir()
+	defer func() { entwareLogDir = oldDir }()
+
+	var mu sync.Mutex
+	disk := "storage:/"
+	var cmds []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/rci/opkg" {
+			mu.Lock()
+			d := disk
+			mu.Unlock()
+			if d == "" {
+				fmt.Fprint(w, `{}`)
+			} else {
+				fmt.Fprintf(w, `{"disk":{"disk":"%s"}}`, d)
+			}
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/rci/" {
+			body, _ := io.ReadAll(r.Body)
+			var req []map[string]string
+			if err := json.Unmarshal(body, &req); err != nil || len(req) == 0 {
+				t.Errorf("RCI parse: %s", body)
+				return
+			}
+			cmd := req[0]["parse"]
+			mu.Lock()
+			cmds = append(cmds, cmd)
+			if cmd == "no opkg disk" {
+				disk = ""
+			}
+			mu.Unlock()
+			fmt.Fprintf(w, `[{"parse":{"status":[{"status":"message","message":"ok: %s"}]}}]`, cmd)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	if err := resetDiskEntware(srv.Client(), srv.URL, []byte(`{"disk":{"disk":"storage:/"}}`)); err != nil {
+		t.Fatalf("resetDiskEntware: %v", err)
+	}
+	got := strings.Join(cmds, "|")
+	want := "no opkg disk|no system mount storage:|erase storage:|system mount storage:"
+	if got != want {
+		t.Errorf("команды = %q, want %q", got, want)
+	}
+	logBytes, _ := os.ReadFile(filepath.Join(entwareLogDir, entwareApplyLogFile))
+	if !strings.Contains(string(logBytes), "очищен") {
+		t.Errorf("в логе нет очистки: %s", logBytes)
+	}
+}
+
+// TestEntwareNdmcParseError: ошибка RCI parse в pretty-printed ответе
+// распознаётся и возвращается как ошибка команды.
+func TestEntwareNdmcParseError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[ { "parse": { "prompt": "(config)", "status": [ { "status": "error", "message": "no such command: bogus." } ] } } ]`)
+	}))
+	defer srv.Close()
+
+	err := entwareNdmcParse(srv.Client(), srv.URL, "bogus")
+	if err == nil || !strings.Contains(err.Error(), "no such command: bogus") {
+		t.Fatalf("err = %v, хотели текст ошибки RCI parse", err)
+	}
+}
+
+// TestResetDiskEntwareEraseError: ошибка erase storage: прерывает подготовку
+// и пишется в лог (установка не идёт на неочищенный диск).
+func TestResetDiskEntwareEraseError(t *testing.T) {
+	oldDir := entwareLogDir
+	entwareLogDir = t.TempDir()
+	defer func() { entwareLogDir = oldDir }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/rci/opkg" {
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/rci/" {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "erase storage:") {
+				fmt.Fprint(w, `[ { "parse": { "status": [ { "status": "error", "message": "erase failed" } ] } } ]`)
+				return
+			}
+			fmt.Fprint(w, `[ { "parse": { "status": [] } } ]`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	err := resetDiskEntware(srv.Client(), srv.URL, []byte(`{}`))
+	if err == nil || !strings.Contains(err.Error(), "erase failed") {
+		t.Fatalf("err = %v, хотели ошибку очистки", err)
 	}
 }

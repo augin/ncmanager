@@ -109,8 +109,12 @@ func entwareSleep(d time.Duration) bool {
 	}
 }
 
+// entwareLogDir — каталог статуса/лога установки (переменная ради тестов,
+// по умолчанию общий logDir).
+var entwareLogDir = logDir
+
 func entwareAppendLogRaw(msg string) {
-	f, err := os.OpenFile(filepath.Join(logDir, entwareApplyLogFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(filepath.Join(entwareLogDir, entwareApplyLogFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return
 	}
@@ -129,7 +133,7 @@ func entwareAppendLog(msg string) {
 }
 
 func entwareSetStatusRaw(status string) {
-	os.WriteFile(filepath.Join(logDir, entwareApplyStatusFile), []byte(status), 0644)
+	os.WriteFile(filepath.Join(entwareLogDir, entwareApplyStatusFile), []byte(status), 0644)
 }
 
 func entwareSetStatus(status string) {
@@ -250,7 +254,60 @@ func keeneticRciGet(httpClient *http.Client, baseURL, path string) ([]byte, int,
 // rciHasError ищет в ответе роутера явную ошибку: роутер часто отдаёт
 // HTTP 200 с ошибкой внутри тела.
 func rciHasError(body []byte) bool {
-	return strings.Contains(string(body), `"status":"error"`)
+	return strings.Contains(string(body), `"status":"error"`) || rciErrorText(body) != ""
+}
+
+// rciErrorText извлекает сообщение об ошибке из JSON-ответа RCI (в том числе
+// pretty-printed, где `"status": "error"` разделён пробелами и обычный
+// strings.Contains его не видит). Пустая строка — ошибок нет.
+func rciErrorText(body []byte) string {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return ""
+	}
+	return findRciErrorText(v)
+}
+
+func findRciErrorText(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		if s, ok := t["status"].(string); ok && strings.EqualFold(s, "error") {
+			if m, ok := t["message"].(string); ok && strings.TrimSpace(m) != "" {
+				return m
+			}
+			return "status error"
+		}
+		for _, val := range t {
+			if msg := findRciErrorText(val); msg != "" {
+				return msg
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if msg := findRciErrorText(val); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
+// entwareNdmcParse выполняет NDMS CLI-команду через RCI parse
+// (`POST /rci/ [{"parse":"..."}]`) — тот же путь, которым пользуется
+// веб-интерфейс/CLI роутера для команд вроде `no opkg disk`,
+// `no system mount storage:`, `erase storage:`.
+func entwareNdmcParse(httpClient *http.Client, baseURL, command string) error {
+	body, status, err := rciPostTo(httpClient, baseURL, "", []map[string]string{{"parse": command}})
+	if err != nil {
+		return fmt.Errorf("%s: %v", command, err)
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d: %s", command, status, responseSnippet(body))
+	}
+	if msg := rciErrorText(body); msg != "" {
+		return fmt.Errorf("%s: %s", command, msg)
+	}
+	return nil
 }
 
 // keeneticGetText выполняет GET к текстовым эндпоинтам роутера (/ci/log,
@@ -349,34 +406,73 @@ func entwareRouterLogFailed(line string) bool {
 	return strings.Contains(line, "exit code") && !strings.Contains(line, "exit code 0")
 }
 
-// resetDiskEntware сбрасывает disk (CLI «no opkg disk»), если предыдущая
-// попытка установки оставила его заданным: без сброса повторный set может не
-// триггернуть установщик. Результат читается обратно — молчаливый no-op не
-// должен выглядеть как успех.
-func resetDiskEntware(httpClient *http.Client, baseURL string) {
-	entwareAppendLog("↩ предыдущая попытка: сбрасываем disk (no opkg disk)...\n")
-	body, status, err := rciPostTo(httpClient, baseURL, "", map[string]any{
-		"opkg": map[string]any{"disk": map[string]any{"no": true}},
-	})
-	if err != nil {
-		entwareAppendLog(fmt.Sprintf("   ↳ сброс не выполнен: %v\n", err))
-		return
+// resetDiskEntware подготавливает внутреннее хранилище перед установкой:
+// сбрасывает disk (NDMS CLI `no opkg disk`), размонтирует хранилище
+// (`no system mount storage:`) и очищает его (`erase storage:`). Все
+// команды идут через RCI parse — тот же путь, что у CLI роутера.
+//
+// Без сброса повторный set может не запустить установщик, а остатки прошлой
+// неудачной попытки на storage:/ мешают новой установке.
+func resetDiskEntware(httpClient *http.Client, baseURL string, cfgBody []byte) error {
+	hasDisk := cfgField(jsonParse(cfgBody), "disk", "disk") != ""
+	if hasDisk {
+		entwareAppendLog("↩ предыдущая попытка: сбрасываем disk (no opkg disk)...\n")
+		if err := entwareNdmcParse(httpClient, baseURL, "no opkg disk"); err != nil {
+			entwareAppendLog(fmt.Sprintf("   ↳ сброс не выполнен: %v\n", err))
+			return fmt.Errorf("не удалось сбросить disk: %v", err)
+		}
+		// Даём NDMS снять настройку и дождаться, пока disk исчезнет из opkg.
+		deadline := time.Now().Add(10 * time.Second)
+		cleared := false
+		for {
+			cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
+			if stateErr == nil && cfgField(jsonParse(cfgBody), "disk", "disk") == "" {
+				cleared = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			if !entwareSleep(500 * time.Millisecond) {
+				return fmt.Errorf("установка отменена")
+			}
+		}
+		if !cleared {
+			if cfgBody, stateErr := entwareFetchState(httpClient, baseURL); stateErr == nil {
+				if left := cfgField(jsonParse(cfgBody), "disk", "disk"); left != "" {
+					entwareAppendLog("   ↳ disk остался: " + left + "\n")
+				}
+			}
+			return fmt.Errorf("disk не сбросился за отведённое время")
+		}
+		entwareAppendLog("   ↳ disk сброшен\n")
 	}
-	if rciHasError(body) {
-		entwareAppendLog(fmt.Sprintf("   ↳ сброс отклонён (HTTP %d): %s\n", status, strings.TrimSpace(string(body))))
-		return
+
+	// Размонтирование: если раздела нет/уже размонтирован — команда может
+	// вернуть ошибку, не считаем её фатальной: итог проверит erase.
+	if err := entwareNdmcParse(httpClient, baseURL, "no system mount storage:"); err != nil {
+		entwareAppendLog(fmt.Sprintf("   ↳ размонтирование storage: %v\n", err))
+	} else {
+		entwareAppendLog("   ↳ storage: размонтирован\n")
 	}
-	time.Sleep(2 * time.Second)
-	cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
-	if stateErr != nil {
-		entwareAppendLog("   ↳ после сброса состояние не прочиталось\n")
-		return
+
+	entwareAppendLog("🧹 Очистка диска storage:/ (erase storage:)...\n")
+	if err := entwareNdmcParse(httpClient, baseURL, "erase storage:"); err != nil {
+		entwareAppendLog(fmt.Sprintf("   ↳ очистка не выполнена: %v\n", err))
+		return fmt.Errorf("не удалось очистить storage:/: %v", err)
 	}
-	if left := cfgField(jsonParse(cfgBody), "disk", "disk"); left != "" {
-		entwareAppendLog("   ↳ disk остался: " + left + "\n")
-		return
+	entwareAppendLog("   ↳ диск storage:/ очищен\n")
+
+	// Возвращаем раздел в работу после очистки: без монтирования
+	// последующая установка (opkg disk storage:/) получает «mount point is
+	// not found» и не может развернуть хранилище.
+	entwareAppendLog("📂 Монтирование storage:/ обратно...\n")
+	if err := entwareNdmcParse(httpClient, baseURL, "system mount storage:"); err != nil {
+		entwareAppendLog(fmt.Sprintf("   ↳ монтирование не выполнено: %v\n", err))
+		return fmt.Errorf("не удалось смонтировать storage:/: %v", err)
 	}
-	entwareAppendLog("   ↳ disk сброшен\n")
+	entwareAppendLog("   ↳ storage: смонтирован\n")
+	return nil
 }
 
 // entwareFetchState читает конфигурацию Entware с роутера (узел opkg).
@@ -633,7 +729,7 @@ func (s *Server) cancelEntwareApply(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getEntwareApplyStatus(w http.ResponseWriter, r *http.Request) {
 	status := "idle"
-	stBytes, _ := os.ReadFile(filepath.Join(logDir, entwareApplyStatusFile))
+	stBytes, _ := os.ReadFile(filepath.Join(entwareLogDir, entwareApplyStatusFile))
 	status = strings.TrimSpace(string(stBytes))
 
 	// Статус «running» без живой задачи (сервер перезапущен) — не висим:
@@ -646,7 +742,7 @@ func (s *Server) getEntwareApplyStatus(w http.ResponseWriter, r *http.Request) {
 		entwareJobMu.Unlock()
 	}
 
-	logBytes, _ := os.ReadFile(filepath.Join(logDir, entwareApplyLogFile))
+	logBytes, _ := os.ReadFile(filepath.Join(entwareLogDir, entwareApplyLogFile))
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
@@ -828,11 +924,10 @@ func entwareDoInstall(httpClient *http.Client, baseURL string, cfgBody []byte) e
 	if entwareIsCancelled() {
 		return fmt.Errorf("установка отменена")
 	}
-	// Предыдущая неудачная попытка могла оставить disk заданным: без сброса
-	// повторный set может не запустить установщик (CLI-эквивалент — «no
-	// opkg disk» перед повторной установкой).
-	if cfgField(jsonParse(cfgBody), "disk", "disk") != "" {
-		resetDiskEntware(httpClient, baseURL)
+	// Перед установкой: сбросить disk (если задан), размонтировать и очистить
+	// внутреннее хранилище от остатков прошлой попытки.
+	if err := resetDiskEntware(httpClient, baseURL, cfgBody); err != nil {
+		return err
 	}
 	if entwareIsCancelled() {
 		return fmt.Errorf("установка отменена")
