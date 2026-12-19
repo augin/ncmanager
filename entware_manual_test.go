@@ -961,3 +961,21 @@ func TestManualComponentsApply(t *testing.T) {
 		t.Fatalf("настройка компонентов не удалась")
 	}
 }
+
+// TestManualRouterAuth — ручная проверка входа на роутер (ENTWARE_TEST_PEER):
+// печатает результат авторизации и версию прошивки. Read-only.
+func TestManualRouterAuth(t *testing.T) {
+	peer := manualPeer(t)
+	t.Logf("пир: %s, домен: %s, логин: %s", peer.Name, peer.RouterDomain, peer.RouterLogin)
+	client, baseURL, err := keeneticSetupClient(peer.RouterDomain, peer.RouterLogin, peer.RouterPassword)
+	if err != nil {
+		t.Fatalf("авторизация не удалась: %v", err)
+	}
+	t.Logf("авторизация OK: %s", baseURL)
+	body, status, err := keeneticRciGet(client, baseURL, "show/version")
+	if err != nil {
+		t.Logf("show/version: %v", err)
+		return
+	}
+	t.Logf("show/version HTTP %d: %s", status, responseSnippet(body))
+}

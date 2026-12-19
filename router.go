@@ -264,11 +264,18 @@ func keeneticAuth(httpClient *http.Client, baseURL, login, password string) erro
 	if err != nil {
 		return fmt.Errorf("auth request failed: %v", err)
 	}
+	req.Header.Set("User-Agent", routerUserAgent())
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect failed: %v", err)
 	}
 	resp.Body.Close()
+
+	// KeeneticOS/NetcrazeOS 5.2+: схема x-ndw4-interactive (SCRAM-подобный
+	// обмен), старый x-ndw2 на 5.2 отвечает 401 даже с верным паролем.
+	if isNDW4Offer(resp.Header) {
+		return keeneticAuthNDW4(httpClient, authURL, login, password)
+	}
 
 	challenge := strings.TrimSpace(resp.Header.Get("X-NDM-Challenge"))
 	realm := strings.TrimSpace(resp.Header.Get("X-NDM-Realm"))
@@ -284,6 +291,7 @@ func keeneticAuth(httpClient *http.Client, baseURL, login, password string) erro
 	authBody, _ := json.Marshal(authPayload)
 	req, _ = http.NewRequest("POST", authURL, bytes.NewReader(authBody))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", routerUserAgent())
 	resp, err = httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("auth failed: %v", err)
