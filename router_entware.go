@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -55,7 +57,59 @@ type entwareState struct {
 	Message   string `json:"message,omitempty"`
 }
 
-func entwareAppendLog(msg string) {
+// entwareJob — текущая задача установки Entware. Отмена закрывает ctx:
+// ожидание развёртывания, сетевые запросы и SSH-подключения прерываются,
+// а запись статуса/лога после отмены подавляется (статус остаётся
+// «cancelled», а не перетирается поздним «failed»).
+type entwareJob struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+var (
+	entwareJobMu  sync.Mutex
+	entwareJobCur *entwareJob
+)
+
+// entwareJobActive сообщает, есть ли запущенная задача установки.
+func entwareJobActive() bool {
+	entwareJobMu.Lock()
+	defer entwareJobMu.Unlock()
+	return entwareJobCur != nil
+}
+
+// entwareIsCancelled — текущая задача отменена пользователем.
+func entwareIsCancelled() bool {
+	entwareJobMu.Lock()
+	defer entwareJobMu.Unlock()
+	return entwareJobCur != nil && entwareJobCur.ctx.Err() != nil
+}
+
+// entwareJobContext — контекст текущей задачи (или Background).
+func entwareJobContext() context.Context {
+	entwareJobMu.Lock()
+	defer entwareJobMu.Unlock()
+	if entwareJobCur != nil {
+		return entwareJobCur.ctx
+	}
+	return context.Background()
+}
+
+// entwareSleep ждёт d, но прерывается при отмене задачи. false — отменено.
+func entwareSleep(d time.Duration) bool {
+	ctx := entwareJobContext()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func entwareAppendLogRaw(msg string) {
 	f, err := os.OpenFile(filepath.Join(logDir, entwareApplyLogFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return
@@ -64,8 +118,27 @@ func entwareAppendLog(msg string) {
 	f.WriteString(msg)
 }
 
-func entwareSetStatus(status string) {
+func entwareAppendLog(msg string) {
+	entwareJobMu.Lock()
+	if entwareJobCur != nil && entwareJobCur.ctx.Err() != nil {
+		entwareJobMu.Unlock()
+		return
+	}
+	entwareAppendLogRaw(msg)
+	entwareJobMu.Unlock()
+}
+
+func entwareSetStatusRaw(status string) {
 	os.WriteFile(filepath.Join(logDir, entwareApplyStatusFile), []byte(status), 0644)
+}
+
+func entwareSetStatus(status string) {
+	entwareJobMu.Lock()
+	defer entwareJobMu.Unlock()
+	if entwareJobCur != nil && entwareJobCur.ctx.Err() != nil {
+		return
+	}
+	entwareSetStatusRaw(status)
 }
 
 func writeEntwareState(w http.ResponseWriter, st entwareState) {
@@ -499,26 +572,79 @@ func (s *Server) applyEntware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	statusBytes, _ := os.ReadFile(filepath.Join(logDir, entwareApplyStatusFile))
-	if strings.TrimSpace(string(statusBytes)) == "running" {
+	// Реальная задача — в памяти процесса. Файл status=running без задачи
+	// (например, сервер перезапустили посреди установки) не считается
+	// занятостью, иначе установка «висела» бы вечно.
+	entwareJobMu.Lock()
+	if entwareJobCur != nil {
+		entwareJobMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "busy"})
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &entwareJob{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	entwareJobCur = job
+	entwareAppendLogRaw("Запуск установки Entware...\n")
+	entwareSetStatusRaw("running")
+	entwareJobMu.Unlock()
 
-	entwareSetStatus("running")
-	os.WriteFile(filepath.Join(logDir, entwareApplyLogFile), []byte("Запуск установки Entware...\n"), 0644)
-
-	go entwareRunInstall(peer)
+	go entwareRunInstall(peer, job)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "started"})
+}
+
+// cancelEntwareApply отменяет текущую установку Entware: помечает статус
+// «cancelled» и рвёт контекст задачи (ожидание и сетевые вызовы).
+func (s *Server) cancelEntwareApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	entwareJobMu.Lock()
+	job := entwareJobCur
+	cancelled := false
+	if job != nil && job.ctx.Err() == nil {
+		job.cancel()
+		entwareAppendLogRaw("⏹ Установка отменена пользователем.\n")
+		entwareSetStatusRaw("cancelled")
+		cancelled = true
+	}
+	entwareJobMu.Unlock()
+
+	// Даём задаче короткое время на кооперативное завершение (контекст
+	// рвёт сетевые вызовы и SSH), чтобы повторный запуск сразу после
+	// отмены не упёрся в ещё живой старый процесс.
+	if cancelled && job != nil {
+		select {
+		case <-job.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	status := "idle"
+	if cancelled || (job != nil && job.ctx.Err() != nil) {
+		status = "cancelled"
+	}
+	json.NewEncoder(w).Encode(map[string]string{"status": status})
 }
 
 func (s *Server) getEntwareApplyStatus(w http.ResponseWriter, r *http.Request) {
 	status := "idle"
 	stBytes, _ := os.ReadFile(filepath.Join(logDir, entwareApplyStatusFile))
 	status = strings.TrimSpace(string(stBytes))
+
+	// Статус «running» без живой задачи (сервер перезапущен) — не висим:
+	// переводим в failed с понятной причиной.
+	if status == "running" && !entwareJobActive() {
+		status = "failed"
+		entwareJobMu.Lock()
+		entwareAppendLogRaw("⚠️ Установка прервана: процесс сервера был перезапущен.\n")
+		entwareSetStatusRaw(status)
+		entwareJobMu.Unlock()
+	}
 
 	logBytes, _ := os.ReadFile(filepath.Join(logDir, entwareApplyLogFile))
 
@@ -573,26 +699,55 @@ func entwareLogLineTime(line string) (time.Time, bool) {
 	return ts, true
 }
 
-func entwareRunInstall(peer Peer) {
+func entwareRunInstall(peer Peer, job *entwareJob) {
+	defer func() {
+		job.cancel()
+		entwareJobMu.Lock()
+		if entwareJobCur == job {
+			entwareJobCur = nil
+		}
+		entwareJobMu.Unlock()
+		close(job.done)
+	}()
 	fail := func(msg string) {
+		if entwareIsCancelled() {
+			return
+		}
 		entwareAppendLog(msg)
 		entwareSetStatus("failed")
 	}
 	done := func(msg string) {
+		if entwareIsCancelled() {
+			return
+		}
 		entwareAppendLog(msg)
 		entwareSetStatus("completed")
 	}
+	// Выход по отмене пользователем: статус уже выставлен в cancelled.
+	ifCancelled := func() bool { return entwareIsCancelled() }
 
-	httpClient, baseURL, err := keeneticSetupClient(peer.RouterDomain, peer.RouterLogin, peer.RouterPassword)
+	httpClient, baseURL, err := keeneticSetupClientCtx(job.ctx, peer.RouterDomain, peer.RouterLogin, peer.RouterPassword)
 	if err != nil {
+		if ifCancelled() {
+			return
+		}
 		fail(fmt.Sprintf("❌ Ошибка подключения к %s: %v\n", peer.RouterDomain, err))
+		return
+	}
+	if ifCancelled() {
 		return
 	}
 
 	entwareAppendLog("🔎 Проверка поддержки установки...\n")
 	components, err := keeneticGetComponents(httpClient, baseURL)
 	if err != nil {
+		if ifCancelled() {
+			return
+		}
 		fail(fmt.Sprintf("❌ не удалось получить компоненты: %v\n", err))
+		return
+	}
+	if ifCancelled() {
 		return
 	}
 	opkg, found := findComponent(components, "opkg")
@@ -603,7 +758,13 @@ func entwareRunInstall(peer Peer) {
 
 	cfgBody, stateErr := entwareFetchState(httpClient, baseURL)
 	if stateErr != nil {
+		if ifCancelled() {
+			return
+		}
 		fail("❌ не удалось прочитать состояние Entware: " + stateErr.Error() + "\n")
+		return
+	}
+	if ifCancelled() {
 		return
 	}
 
@@ -612,12 +773,21 @@ func entwareRunInstall(peer Peer) {
 		installed = true
 		entwareAppendLog("✅ Entware найден на диске (/opt), в конфиге initrc отсутствует\n")
 	}
+	if ifCancelled() {
+		return
+	}
 
 	if installed {
 		entwareAppendLog("✅ Entware уже установлен\n")
 	} else {
 		if err := entwareDoInstall(httpClient, baseURL, cfgBody); err != nil {
+			if ifCancelled() {
+				return
+			}
 			fail("❌ " + err.Error() + "\n")
+			return
+		}
+		if ifCancelled() {
 			return
 		}
 		entwareAppendLog("✅ Entware установлен\n")
@@ -628,6 +798,9 @@ func entwareRunInstall(peer Peer) {
 	} else {
 		entwareAppendLog("✅ конфигурация сохранена\n")
 	}
+	if ifCancelled() {
+		return
+	}
 
 	// Контракт флоу: Entware установлен ⇒ пароль SSH = пароль роутера.
 	// Шаг выполняется и в ветке «уже установлен»: статус кнопки мог
@@ -635,7 +808,13 @@ func entwareRunInstall(peer Peer) {
 	entwareAppendLog("🔑 Смена пароля Entware на пароль роутера...\n")
 	method, err := entwareChangePassword(httpClient, baseURL, routerSSHHost(peer.RouterDomain), peer.RouterPassword)
 	if err != nil {
+		if ifCancelled() {
+			return
+		}
 		fail("❌ " + err.Error() + "\n")
+		return
+	}
+	if ifCancelled() {
 		return
 	}
 	entwareAppendLog(fmt.Sprintf("✅ Пароль Entware (root) заменён на пароль роутера (%s, подтверждено)\n", method))
@@ -646,11 +825,17 @@ func entwareRunInstall(peer Peer) {
 // сброс остатков прошлой попытки, подбор установщика по архитектуре, запуск
 // через RCI и ожидание с трансляцией журнала роутера. nil — установлено.
 func entwareDoInstall(httpClient *http.Client, baseURL string, cfgBody []byte) error {
+	if entwareIsCancelled() {
+		return fmt.Errorf("установка отменена")
+	}
 	// Предыдущая неудачная попытка могла оставить disk заданным: без сброса
 	// повторный set может не запустить установщик (CLI-эквивалент — «no
 	// opkg disk» перед повторной установкой).
 	if cfgField(jsonParse(cfgBody), "disk", "disk") != "" {
 		resetDiskEntware(httpClient, baseURL)
+	}
+	if entwareIsCancelled() {
+		return fmt.Errorf("установка отменена")
 	}
 
 	arch, hwID, err := entwareVersionInfo(httpClient, baseURL)
@@ -695,7 +880,12 @@ func entwareDoInstall(httpClient *http.Client, baseURL string, cfgBody []byte) e
 	deadline := time.Now().Add(entwareInstallTimeout)
 	lastReport := time.Now()
 	for time.Now().Before(deadline) {
-		time.Sleep(entwarePollInterval)
+		if !entwareSleep(entwarePollInterval) {
+			return fmt.Errorf("установка отменена")
+		}
+		if entwareIsCancelled() {
+			return fmt.Errorf("установка отменена")
+		}
 		if time.Since(lastReport) >= entwareReportInterval {
 			entwareAppendLog("⏳ Установка выполняется...\n")
 			lastReport = time.Now()
@@ -916,6 +1106,9 @@ func entwareWebCliProbe(httpClient *http.Client, baseURL string, allowSingleQuot
 
 	var found []webCliCombo
 	for _, transport := range transports {
+		if entwareIsCancelled() {
+			return nil
+		}
 		for _, tmpl := range tmpls {
 			if !allowSingleQuoted && strings.Contains(tmpl, "'") {
 				continue
@@ -1049,6 +1242,9 @@ func entwareInterpretPassword(out, via, addr, newPassword string) entwarePasswor
 // входом по SSH с новым паролем. Возвращает описание способа
 // (например «passwd, rci exec, проверено по хэшу»).
 func entwareChangePassword(httpClient *http.Client, baseURL, host, newPassword string) (string, error) {
+	if entwareIsCancelled() {
+		return "", fmt.Errorf("установка отменена")
+	}
 	addr := net.JoinHostPort(host, entwareSSHPort)
 	script := entwarePasswordOneLine(newPassword)
 	cmdClient := entwareCmdClient(httpClient)
@@ -1069,6 +1265,9 @@ func entwareChangePassword(httpClient *http.Client, baseURL, host, newPassword s
 	} else {
 		entwareAppendLog("⚠️ RCI exec sh не сработал — пробуем /webcli/parse\n")
 	}
+	if entwareIsCancelled() {
+		return "", fmt.Errorf("установка отменена")
+	}
 
 	// 2. Та же CLI-команда через /webcli/parse: формат запроса документируют
 	//    негласно, поэтому рабочую пару «транспорт × форма» ищем пробой.
@@ -1088,6 +1287,9 @@ func entwareChangePassword(httpClient *http.Client, baseURL, host, newPassword s
 	}
 
 	for _, combo := range combos {
+		if entwareIsCancelled() {
+			return "", fmt.Errorf("установка отменена")
+		}
 		// Ответ НЕ пишем в лог: он может содержать команду с паролем.
 		out, status, err := entwareWebCliSend(cmdClient, baseURL, combo.transport, fmt.Sprintf(combo.tmpl, script))
 		if err != nil || status != http.StatusOK {
@@ -1103,6 +1305,9 @@ func entwareChangePassword(httpClient *http.Client, baseURL, host, newPassword s
 	}
 
 	// 3. Запасной путь — SSH на 222-й порт.
+	if entwareIsCancelled() {
+		return "", fmt.Errorf("установка отменена")
+	}
 	return entwareSetSSHPassword(host, newPassword)
 }
 
@@ -1149,6 +1354,9 @@ func entwareSetSSHPassword(host, newPassword string) (string, error) {
 	var output, via string
 	hardFails := 0
 	for attempt := 1; attempt <= entwareSSHAttempts; attempt++ {
+		if entwareIsCancelled() {
+			return "", fmt.Errorf("установка отменена")
+		}
 		executed := false
 		for _, a := range attempts {
 			out, err := a.run()
@@ -1177,7 +1385,9 @@ func entwareSetSSHPassword(host, newPassword string) (string, error) {
 				break
 			}
 		}
-		time.Sleep(entwareSSHDelay)
+		if !entwareSleep(entwareSSHDelay) {
+			return "", fmt.Errorf("установка отменена")
+		}
 	}
 	if lastErr != nil {
 		return "", fmt.Errorf("не удалось подключиться по SSH к %s: %w", addr, lastErr)
@@ -1192,10 +1402,15 @@ func entwareSetSSHPassword(host, newPassword string) (string, error) {
 	}
 
 	for attempt := 1; attempt <= entwareSSHVerifyAttempts; attempt++ {
+		if entwareIsCancelled() {
+			return "", fmt.Errorf("установка отменена")
+		}
 		if _, err := entwareSSHRun(addr, entwareSSHUser, newPassword, "exit 0", ""); err == nil {
 			return method + ", " + via, nil
 		}
-		time.Sleep(entwareSSHVerifyDelay)
+		if !entwareSleep(entwareSSHVerifyDelay) {
+			return "", fmt.Errorf("установка отменена")
+		}
 	}
 	return "", fmt.Errorf("не удалось подтвердить смену пароля: новым паролем подключиться не удалось (%s)", addr)
 }
@@ -1211,6 +1426,23 @@ func entwareSSHNotReady(err error) bool {
 	return strings.Contains(s, "connection refused") ||
 		strings.Contains(s, "connection reset") ||
 		strings.Contains(s, "broken pipe")
+}
+
+// entwareSSHDial — подключение по SSH с контекстом задачи установки:
+// отмена прерывает ожидание соединения.
+func entwareSSHDial(addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	ctx := entwareJobContext()
+	d := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return ssh.NewClient(c, chans, reqs), nil
 }
 
 // entwareSSHRun выполняет одну команду по SSH: пароль по умолчанию или
@@ -1232,11 +1464,21 @@ func entwareSSHRunAuth(addr, user string, passwords []string, script, stdin stri
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
 	}
-	client, err := ssh.Dial("tcp", addr, config)
+	client, err := entwareSSHDial(addr, config)
 	if err != nil {
 		return "", err
 	}
 	defer client.Close()
+	// Отмена задачи установки рвёт текущую SSH-сессию (Wait может ждать долго).
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-entwareJobContext().Done():
+			client.Close()
+		case <-done:
+		}
+	}()
 
 	session, err := client.NewSession()
 	if err != nil {

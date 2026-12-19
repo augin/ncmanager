@@ -504,14 +504,43 @@ func mustCookieJar() *cookiejar.Jar {
 	return jar
 }
 
+// contextRoundTripper прокидывает контекст в каждый HTTP-запрос клиента:
+// отмена контекста (кнопка «Отменить установку») прерывает и текущий
+// запрос, а не ждёт его таймаута.
+type contextRoundTripper struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (t *contextRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.ctx != nil {
+		req = req.WithContext(t.ctx)
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
 func keeneticSetupClient(domain, login, password string) (*http.Client, string, error) {
+	return keeneticSetupClientCtx(context.Background(), domain, login, password)
+}
+
+// keeneticSetupClientCtx — как keeneticSetupClient, но с контекстом:
+// отмена прерывает авторизацию и все последующие запросы клиента.
+func keeneticSetupClientCtx(ctx context.Context, domain, login, password string) (*http.Client, string, error) {
 	var errs []string
 	for _, baseURL := range routerBaseURLs(domain) {
 		for attempt := 1; attempt <= keeneticAuthAttempts; attempt++ {
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
 			client := newKeeneticClient()
 			if strings.HasPrefix(baseURL, "https://") {
 				client.Transport = newRouterTransport(true)
 			}
+			client.Transport = &contextRoundTripper{ctx: ctx, base: client.Transport}
 			err := keeneticAuth(client, baseURL, login, password)
 			if err == nil {
 				rememberRouterScheme(domain, strings.SplitN(baseURL, "://", 2)[0])

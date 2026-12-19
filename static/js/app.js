@@ -1176,6 +1176,49 @@ function closeText() {
 
 function closeRouterModal() {
 	document.getElementById('routerModal').classList.remove('show');
+	setEntwareCancelVisible(false);
+}
+
+function setEntwareCancelVisible(visible) {
+	const btn = document.getElementById('routerCancelBtn');
+	if (!btn) return;
+	btn.style.display = visible ? '' : 'none';
+	btn.disabled = false;
+	btn.textContent = 'Отменить установку';
+}
+
+// cancelEntwareInstall прерывает зависшую установку Entware: бэкенд
+// помечает статус cancelled и рвёт контекст задачи.
+async function cancelEntwareInstall() {
+	const btn = document.getElementById('routerCancelBtn');
+	if (btn) {
+		btn.disabled = true;
+		btn.textContent = 'Отмена...';
+	}
+	try {
+		const res = await xhr('POST', '/entware/apply/cancel', {}, { timeout: 30000 });
+		if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+		const data = await res.json();
+		const log = document.getElementById('routerLog');
+		if (log && data && data.status !== 'cancelled') {
+			log.textContent += '\n⏹ Установка не выполняется.\n';
+			log.scrollTop = log.scrollHeight;
+			if (btn) {
+				btn.disabled = false;
+				btn.textContent = 'Отменить установку';
+			}
+		}
+	} catch (e) {
+		const log = document.getElementById('routerLog');
+		if (log) {
+			log.textContent += '\n❌ Не удалось отменить установку: ' + e.message + '\n';
+			log.scrollTop = log.scrollHeight;
+		}
+		if (btn) {
+			btn.disabled = false;
+			btn.textContent = 'Отменить установку';
+		}
+	}
 }
 
 async function configureRouter(id) {
@@ -1495,6 +1538,7 @@ async function installEntware(id) {
 
 	const closeBtn = document.getElementById('routerCloseBtn');
 	if (closeBtn) closeBtn.style.display = 'none';
+	setEntwareCancelVisible(true);
 	const dlBtn = document.getElementById('keeneticDownloadBtn');
 	if (dlBtn) dlBtn.style.display = 'none';
 
@@ -1507,6 +1551,7 @@ async function installEntware(id) {
 		const startRes = await xhr('POST', '/entware/apply', { peerId: id });
 		if (!startRes.ok) {
 			log.textContent += '❌ Ошибка запуска: ' + (await startRes.text()) + '\n';
+			setEntwareCancelVisible(false);
 			if (closeBtn) closeBtn.style.display = '';
 			if (dlBtn) dlBtn.style.display = '';
 			return;
@@ -1523,8 +1568,9 @@ async function installEntware(id) {
 						log.textContent = data.log;
 						log.scrollTop = log.scrollHeight;
 					}
-					if (data.status === 'completed' || data.status === 'failed') {
+					if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
 						clearInterval(poll);
+						setEntwareCancelVisible(false);
 						if (closeBtn) closeBtn.style.display = '';
 						if (dlBtn) dlBtn.style.display = '';
 						entwareStatusCache.delete(id);
@@ -1539,6 +1585,7 @@ async function installEntware(id) {
 			if (pollCount > 1500) {
 				clearInterval(poll);
 				log.textContent += '\n⏰ Таймаут ожидания\n';
+				setEntwareCancelVisible(false);
 				if (closeBtn) closeBtn.style.display = '';
 				if (dlBtn) dlBtn.style.display = '';
 				entwareStatusCache.delete(id);
@@ -1547,6 +1594,7 @@ async function installEntware(id) {
 		}, 500);
 	} catch (e) {
 		log.textContent += '❌ Ошибка: ' + e.message + '\n';
+		setEntwareCancelVisible(false);
 		if (closeBtn) closeBtn.style.display = '';
 		if (dlBtn) dlBtn.style.display = '';
 	}

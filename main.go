@@ -130,6 +130,7 @@ func main() {
 	api.HandleFunc("/peers/keenetic-entware-status/", withAuth(server.getPeerEntwareStatus))
 	api.HandleFunc("/entware/apply", withAuth(server.applyEntware))
 	api.HandleFunc("/entware/apply/status", withAuth(server.getEntwareApplyStatus))
+	api.HandleFunc("/entware/apply/cancel", withAuth(server.cancelEntwareApply))
 	api.HandleFunc("/peers/firc-status/", withAuth(server.getPeerFircStatus))
 	api.HandleFunc("/firc/apply", withAuth(server.applyFirc))
 	api.HandleFunc("/firc/apply/status", withAuth(server.getFircApplyStatus))

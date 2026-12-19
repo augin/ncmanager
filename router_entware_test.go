@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEntwareInstalled(t *testing.T) {
@@ -463,5 +465,71 @@ func TestEntwareExecShRCI(t *testing.T) {
 	}
 	if entwarePasswordMethod(out) != "chpasswd" {
 		t.Errorf("method = %q, want chpasswd", entwarePasswordMethod(out))
+	}
+}
+
+// TestEntwareJobCancel: отмена рвёт контекст задачи, entwareIsCancelled
+// становится true, а entwareSleep прерывается (ожидание установки не висит).
+func TestEntwareJobCancel(t *testing.T) {
+	entwareJobMu.Lock()
+	prev := entwareJobCur
+	entwareJobMu.Unlock()
+	defer func() {
+		entwareJobMu.Lock()
+		entwareJobCur = prev
+		entwareJobMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &entwareJob{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	entwareJobMu.Lock()
+	entwareJobCur = job
+	entwareJobMu.Unlock()
+
+	if entwareIsCancelled() {
+		t.Fatal("новая задача не должна считаться отменённой")
+	}
+	if !entwareSleep(5 * time.Millisecond) {
+		t.Fatal("entwareSleep не должен возвращать false без отмены")
+	}
+	job.cancel()
+	if !entwareIsCancelled() {
+		t.Fatal("после cancel должна быть отмена")
+	}
+	start := time.Now()
+	if entwareSleep(time.Second) {
+		t.Fatal("entwareSleep должен прерваться при отмене")
+	}
+	if time.Since(start) > 300*time.Millisecond {
+		t.Errorf("entwareSleep ждал слишком долго: %v", time.Since(start))
+	}
+}
+
+// TestEntwareCancelHandlerIdle: отмена без активной задачи отвечает 200 и
+// не падает (кнопка не должна ломать интерфейс).
+func TestEntwareCancelHandlerIdle(t *testing.T) {
+	entwareJobMu.Lock()
+	prev := entwareJobCur
+	entwareJobCur = nil
+	entwareJobMu.Unlock()
+	defer func() {
+		entwareJobMu.Lock()
+		entwareJobCur = prev
+		entwareJobMu.Unlock()
+	}()
+
+	s := &Server{}
+	req := httptest.NewRequest(http.MethodPost, "/entware/apply/cancel", nil)
+	rr := httptest.NewRecorder()
+	s.cancelEntwareApply(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("HTTP %d, want 200", rr.Code)
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	if resp["status"] != "idle" {
+		t.Errorf("status = %q, want idle", resp["status"])
 	}
 }
