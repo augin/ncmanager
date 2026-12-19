@@ -39,7 +39,10 @@ type routerCacheEntry struct {
 	available bool
 	model     string
 	version   string
-	ts        time.Time
+	// errText — реальная причина недоступности (ошибка авторизации/RCI/сети),
+	// чтобы статус показывал не общее «роутер недоступен», а что случилось.
+	errText string
+	ts      time.Time
 }
 
 var (
@@ -101,8 +104,11 @@ func (s *Server) getPeerRouterInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getRouterInfo(httpClient *http.Client, baseURL string) (model, version string, err error) {
 	payload := map[string]any{"show": map[string]any{"version": true}}
 	data, status, err := keeneticRciPost(httpClient, baseURL, payload)
-	if err != nil || status != http.StatusOK {
+	if err != nil {
 		return "", "", fmt.Errorf("RCI failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return "", "", fmt.Errorf("RCI HTTP %d: %s", status, responseSnippet(data))
 	}
 	var resp struct {
 		Show struct {
@@ -141,7 +147,10 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 
 	if peer.RouterDomain == "" {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"available": false, "model": "", "version": ""})
+		json.NewEncoder(w).Encode(map[string]any{
+			"available": false, "model": "", "version": "",
+			"error": "домен роутера не задан",
+		})
 		return
 	}
 
@@ -158,21 +167,24 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 			"available": entry.available,
 			"model":     entry.model,
 			"version":   entry.version,
+			"error":     entry.errText,
 		})
 		return
 	}
 
 	var available bool
-	var model, version string
+	var model, version, errMsg string
 
 	if peer.RouterLogin != "" && peer.RouterPassword != "" {
 		httpClient, baseURL, err := keeneticSetupClient(peer.RouterDomain, peer.RouterLogin, peer.RouterPassword)
 		if err != nil {
 			available = false
+			errMsg = err.Error()
 		} else {
 			m, v, err := s.getRouterInfo(httpClient, baseURL)
 			if err != nil {
 				available = false
+				errMsg = err.Error()
 			} else {
 				available = true
 				model = m
@@ -180,7 +192,7 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		available = checkRouterHTTPAvailability(peer.RouterDomain)
+		available, errMsg = checkRouterHTTPAvailability(peer.RouterDomain)
 	}
 
 	routerCacheMu.Lock()
@@ -188,6 +200,7 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 		available: available,
 		model:     model,
 		version:   version,
+		errText:   errMsg,
 		ts:        time.Now(),
 	}
 	routerCacheMu.Unlock()
@@ -197,10 +210,15 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 		"available": available,
 		"model":     model,
 		"version":   version,
+		"error":     errMsg,
 	})
 }
 
-func checkRouterHTTPAvailability(domain string) bool {
+// checkRouterHTTPAvailability проверяет доступность веб-интерфейса роутера
+// без учётных данных (проверка, когда логин/пароль не заданы). Возвращает
+// также реальную причину недоступности — последнюю/сводную ошибку.
+func checkRouterHTTPAvailability(domain string) (bool, string) {
+	var errs []string
 	for _, baseURL := range routerBaseURLs(domain) {
 		client := &http.Client{
 			Timeout: 10 * time.Second,
@@ -217,8 +235,12 @@ func checkRouterHTTPAvailability(domain string) bool {
 		if err == nil {
 			resp.Body.Close()
 			rememberRouterScheme(domain, strings.SplitN(baseURL, "://", 2)[0])
-			return true
+			return true, ""
 		}
+		errs = append(errs, fmt.Sprintf("%s: %v", baseURL, err))
 	}
-	return false
+	if len(errs) == 0 {
+		return false, "нет адресов для подключения"
+	}
+	return false, strings.Join(errs, "; ")
 }

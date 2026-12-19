@@ -63,7 +63,13 @@ func preferIPv4(ips []net.IPAddr) []net.IPAddr {
 }
 
 // routerGoodIPTTL — сколько помнится последний рабочий адрес роутера.
-const routerGoodIPTTL = 10 * time.Minute
+const routerGoodIPTTL = 30 * time.Minute
+
+// routerRelayPoolMax — сколько рабочих релеев KeenDNS помнить глобально.
+const routerRelayPoolMax = 8
+
+// routerExtraDNSTimeout — таймаут резервного резолва через публичные DNS.
+const routerExtraDNSTimeout = 2 * time.Second
 
 type routerGoodIPEntry struct {
 	ip net.IP
@@ -73,35 +79,176 @@ type routerGoodIPEntry struct {
 var (
 	routerGoodIPMu sync.Mutex
 	routerGoodIP   = map[string]routerGoodIPEntry{}
+	// routerRelayGoodIPs — рабочие IP релеев KeenDNS, общие для всех
+	// KeenDNS-доменов: релеи обслуживают любые имена *.netcraze.* /
+	// *.keenetic.*, а DNS отдаёт случайное подмножество (иногда только
+	// недоступный релей). Свежие адреса идут первыми, старые вытесняются.
+	routerRelayGoodIPs []routerGoodIPEntry
+	// routerExtraLookupIP — резервный резолв через публичные DNS; переменная
+	// ради тестов.
+	routerExtraLookupIP = lookupRouterExtraIPs
 )
 
-// rememberRouterGoodIP запоминает адрес, на котором соединение реально// работало: релей KeenDNS отдаёт разные IP (среди них бывают мёртвые), и
+// keendnsZones — зоны KeenDNS/CrazeDNS: их имена отдаются облачными
+// релеями, общими для этих зон.
+var keendnsZones = []string{
+	"keenetic.pro", "keenetic.link", "keenetic.name", "keenetic.io",
+	"netcraze.pro", "netcraze.net", "netcraze.io", "netcraze.club", "crazedns.ru",
+}
+
+// isKeenDNSHost сообщает, что домен принадлежит зоне KeenDNS — для него
+// имеет смысл пул общих релеев и резервный резолв.
+func isKeenDNSHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, z := range keendnsZones {
+		if h == z || strings.HasSuffix(h, "."+z) {
+			return true
+		}
+	}
+	return false
+}
+
+// rememberRouterGoodIP запоминает адрес, на котором соединение реально
+// работало: релей KeenDNS отдаёт разные IP (среди них бывают мёртвые), и
 // DNS в момент проверки может вернуть только мёртвый — тогда вспоминаем
 // последний рабочий адрес и пробуем его первым.
 func rememberRouterGoodIP(host string, ip net.IP) {
 	routerGoodIPMu.Lock()
 	routerGoodIP[host] = routerGoodIPEntry{ip: ip, ts: time.Now()}
+	if isKeenDNSHost(host) {
+		rememberRelayGoodIPLocked(ip)
+	}
 	routerGoodIPMu.Unlock()
 }
 
-// preferredRouterIPs — кандидаты для подключения: сначала последний
-// рабочий адрес, затем все из DNS в порядке preferIPv4 (без дублей).
-func preferredRouterIPs(host string, ips []net.IPAddr) []net.IPAddr {
-	ordered := preferIPv4(ips)
+// forgetRouterGoodIP убирает адрес из кеша после неудачного подключения,
+// чтобы не тратить на него время при каждом следующем запросе.
+func forgetRouterGoodIP(host string, ip net.IP) {
 	routerGoodIPMu.Lock()
-	e, ok := routerGoodIP[host]
-	routerGoodIPMu.Unlock()
-	if !ok || time.Since(e.ts) > routerGoodIPTTL {
-		return ordered
+	if e, ok := routerGoodIP[host]; ok && e.ip.Equal(ip) {
+		delete(routerGoodIP, host)
 	}
-	out := make([]net.IPAddr, 0, len(ordered)+1)
-	out = append(out, net.IPAddr{IP: e.ip})
-	for _, a := range ordered {
-		if !a.IP.Equal(e.ip) {
-			out = append(out, a)
+	if isKeenDNSHost(host) {
+		kept := routerRelayGoodIPs[:0]
+		for _, e := range routerRelayGoodIPs {
+			if !e.ip.Equal(ip) {
+				kept = append(kept, e)
+			}
+		}
+		routerRelayGoodIPs = kept
+	}
+	routerGoodIPMu.Unlock()
+}
+
+// rememberRelayGoodIPLocked добавляет релей в общий пул (вызывать под
+// routerGoodIPMu): свежий в начало, дубли схлопываются, размер ограничен.
+func rememberRelayGoodIPLocked(ip net.IP) {
+	now := time.Now()
+	out := make([]routerGoodIPEntry, 0, routerRelayPoolMax)
+	out = append(out, routerGoodIPEntry{ip: ip, ts: now})
+	for _, e := range routerRelayGoodIPs {
+		if now.Sub(e.ts) > routerGoodIPTTL || e.ip.Equal(ip) {
+			continue
+		}
+		if len(out) >= routerRelayPoolMax {
+			break
+		}
+		out = append(out, e)
+	}
+	routerRelayGoodIPs = out
+}
+
+// sanitizeRouterIPs убирает пустые/неопределённые адреса (DNS KeenDNS иногда
+// отдаёт 0.0.0.0), дубли и ставит IPv4 вперёд.
+func sanitizeRouterIPs(ips []net.IPAddr) []net.IPAddr {
+	seen := make(map[string]bool, len(ips))
+	clean := make([]net.IPAddr, 0, len(ips))
+	for _, a := range ips {
+		if a.IP == nil || a.IP.IsUnspecified() {
+			continue
+		}
+		key := a.IP.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		clean = append(clean, a)
+	}
+	return preferIPv4(clean)
+}
+
+// preferredRouterIPs — кандидаты для подключения: сначала запомненный
+// рабочий адрес (и общий пул релеев KeenDNS), затем все из DNS в порядке
+// preferIPv4 (без дублей и неопределённых адресов).
+func preferredRouterIPs(host string, ips []net.IPAddr) []net.IPAddr {
+	ordered := sanitizeRouterIPs(ips)
+	now := time.Now()
+
+	out := make([]net.IPAddr, 0, len(ordered)+routerRelayPoolMax+1)
+	seen := make(map[string]bool, len(ordered)+routerRelayPoolMax+1)
+	add := func(ip net.IP) {
+		if ip == nil || ip.IsUnspecified() {
+			return
+		}
+		key := ip.String()
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, net.IPAddr{IP: ip})
+	}
+
+	routerGoodIPMu.Lock()
+	if e, ok := routerGoodIP[host]; ok && now.Sub(e.ts) <= routerGoodIPTTL {
+		add(e.ip)
+	}
+	if isKeenDNSHost(host) {
+		for _, e := range routerRelayGoodIPs {
+			if now.Sub(e.ts) <= routerGoodIPTTL {
+				add(e.ip)
+			}
 		}
 	}
+	routerGoodIPMu.Unlock()
+
+	for _, a := range ordered {
+		add(a.IP)
+	}
 	return out
+}
+
+// lookupRouterExtraIPs — резервный резолв KeenDNS-имени через публичные
+// DNS: разные резолверы кешируют разные подмножества релеев, и если
+// локальный DNS отдал только недоступный, другой даст живой адрес.
+func lookupRouterExtraIPs(ctx context.Context, host string) []net.IPAddr {
+	servers := []string{"1.1.1.1:53", "9.9.9.9:53", "8.8.8.8:53"}
+	type result []net.IPAddr
+	ch := make(chan result, len(servers))
+	for _, server := range servers {
+		server := server
+		go func() {
+			r := &net.Resolver{
+				PreferGo: true,
+				Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, server)
+				},
+			}
+			rctx, cancel := context.WithTimeout(ctx, routerExtraDNSTimeout)
+			defer cancel()
+			ips, err := r.LookupIPAddr(rctx, host)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			ch <- ips
+		}()
+	}
+	var all []net.IPAddr
+	for range servers {
+		all = append(all, <-ch...)
+	}
+	return all
 }
 
 // routerTLSProbeTimeout — пробный TLS-хендшейк при выборе адреса роутера.
@@ -125,43 +272,74 @@ func routerDialContext(ctx context.Context, network, addr string, checkTLS bool)
 	}
 	ips, err := routerLookupIP(ctx, host)
 	if err != nil {
-		return nil, err
+		if !isKeenDNSHost(host) {
+			return nil, err
+		}
+		ips = nil
 	}
+
+	tried := make(map[string]bool)
 	var firstErr error
-	for _, ip := range preferredRouterIPs(host, ips) {
-		target := net.JoinHostPort(ip.IP.String(), port)
-		d := net.Dialer{Timeout: routerDialTimeout}
-		conn, err := d.DialContext(ctx, network, target)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+	try := func(candidates []net.IPAddr) (net.Conn, bool) {
+		for _, ip := range candidates {
+			key := ip.IP.String()
+			if tried[key] {
+				continue
 			}
-			continue
-		}
-		if !checkTLS {
+			tried[key] = true
+			target := net.JoinHostPort(key, port)
+			d := net.Dialer{Timeout: routerDialTimeout}
+			conn, err := d.DialContext(ctx, network, target)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", target, err)
+				}
+				forgetRouterGoodIP(host, ip.IP)
+				continue
+			}
+			if !checkTLS {
+				rememberRouterGoodIP(host, ip.IP)
+				return conn, true
+			}
+			// Пробный хендшейк на отдельном соединении: транспорт делает свой,
+			// поэтому здоровый адрес берём заново.
+			probeErr := routerTLSProbe(ctx, conn, host)
+			conn.Close()
+			if probeErr != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", target, probeErr)
+				}
+				forgetRouterGoodIP(host, ip.IP)
+				continue
+			}
+			fresh, err := d.DialContext(ctx, network, target)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", target, err)
+				}
+				forgetRouterGoodIP(host, ip.IP)
+				continue
+			}
 			rememberRouterGoodIP(host, ip.IP)
-			return conn, nil
+			return fresh, true
 		}
-		// Пробный хендшейк на отдельном соединении: транспорт делает свой,
-		// поэтому здоровый адрес берём заново.
-		probeErr := routerTLSProbe(ctx, conn, host)
-		conn.Close()
-		if probeErr != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("%s: %w", target, probeErr)
-			}
-			continue
-		}
-		fresh, err := d.DialContext(ctx, network, target)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		rememberRouterGoodIP(host, ip.IP)
-		return fresh, nil
+		return nil, false
 	}
+
+	if conn, ok := try(preferredRouterIPs(host, ips)); ok {
+		return conn, nil
+	}
+
+	// Все адреса из локального DNS отработали неудачно: для KeenDNS
+	// пробуем резервный резолв через публичные DNS.
+	if isKeenDNSHost(host) {
+		if extra := routerExtraLookupIP(ctx, host); len(extra) > 0 {
+			if conn, ok := try(preferredRouterIPs(host, extra)); ok {
+				return conn, nil
+			}
+		}
+	}
+
 	if firstErr == nil {
 		firstErr = fmt.Errorf("no addresses for %s", host)
 	}
@@ -270,6 +448,13 @@ func keeneticAuth(httpClient *http.Client, baseURL, login, password string) erro
 		return fmt.Errorf("connect failed: %v", err)
 	}
 	resp.Body.Close()
+
+	// Не 401 (например, 302 на https от http или страница ошибки релея) —
+	// транспортный сбой, а не «роутер без NDMS auth»: такую ошибку нужно
+	// повторять (свежий DNS/другой релей), а не считать окончательной.
+	if resp.StatusCode != http.StatusUnauthorized {
+		return fmt.Errorf("GET /auth: неожиданный ответ HTTP %d", resp.StatusCode)
+	}
 
 	// KeeneticOS/NetcrazeOS 5.2+: схема x-ndw4-interactive (SCRAM-подобный
 	// обмен), старый x-ndw2 на 5.2 отвечает 401 даже с верным паролем.

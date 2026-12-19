@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -317,5 +318,127 @@ func TestRouterDialContextRemembersGoodIP(t *testing.T) {
 	body, _ := io.ReadAll(resp2.Body)
 	if string(body) != "ok" {
 		t.Errorf("тело = %q, want ok", body)
+	}
+}
+
+// cleanRelayPool сбрасывает общий пул релеев KeenDNS между тестами.
+func cleanRelayPool() {
+	routerGoodIPMu.Lock()
+	routerRelayGoodIPs = nil
+	routerGoodIPMu.Unlock()
+}
+
+// TestPreferredRouterIPsSanitizes: неопределённые адреса (0.0.0.0 — такой
+// ответ встречается у DNS KeenDNS) отбрасываются, дубли схлопываются.
+func TestPreferredRouterIPsSanitizes(t *testing.T) {
+	const host = "clean.example"
+	cleanGoodIP(host)
+	got := preferredRouterIPs(host, []net.IPAddr{
+		{IP: net.ParseIP("0.0.0.0")},
+		{IP: net.ParseIP("::")},
+		{IP: net.ParseIP("1.2.3.4")},
+		{IP: net.ParseIP("1.2.3.4")},
+	})
+	if len(got) != 1 || got[0].IP.String() != "1.2.3.4" {
+		t.Fatalf("preferredRouterIPs = %v, want [1.2.3.4]", got)
+	}
+}
+
+// TestPreferredRouterIPsSharesKeenDNSRelays: рабочий IP одного KeenDNS-домена
+// пробуется первым и для другого — релеи у KeenDNS общие, а DNS иногда
+// отдаёт только недоступный релей.
+func TestPreferredRouterIPsSharesKeenDNSRelays(t *testing.T) {
+	const hostA = "aaaaaaaaaaaaaaaaaaaaaaaa.netcraze.io"
+	const hostB = "bbbbbbbbbbbbbbbbbbbbbbbb.netcraze.io"
+	cleanGoodIP(hostA)
+	cleanGoodIP(hostB)
+	cleanRelayPool()
+	defer func() {
+		cleanGoodIP(hostA)
+		cleanGoodIP(hostB)
+		cleanRelayPool()
+	}()
+
+	rememberRouterGoodIP(hostA, net.ParseIP("5.6.7.8"))
+	got := preferredRouterIPs(hostB, []net.IPAddr{{IP: net.ParseIP("9.9.9.9")}})
+	if len(got) < 1 || got[0].IP.String() != "5.6.7.8" {
+		t.Fatalf("первый кандидат = %v, хотели запомненный релей 5.6.7.8", got)
+	}
+}
+
+// TestRouterDialContextExtraDNSFallback: локальный DNS отдал только мёртвый
+// адрес — диалер добирает адреса резервным резолвом (публичные DNS) и
+// подключается к живому.
+func TestRouterDialContextExtraDNSFallback(t *testing.T) {
+	const host = "0123456789abcdef01234567.netcraze.io"
+	port := newRouterTestEndpoints(t)
+	cleanGoodIP(host)
+	cleanRelayPool()
+	defer func() {
+		cleanGoodIP(host)
+		cleanRelayPool()
+	}()
+
+	oldLookup := routerLookupIP
+	oldExtra := routerExtraLookupIP
+	routerLookupIP = func(ctx context.Context, h string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil // чёрная дыра
+	}
+	extraCalls := 0
+	routerExtraLookupIP = func(ctx context.Context, h string) []net.IPAddr {
+		extraCalls++
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.2")}}
+	}
+	defer func() {
+		routerLookupIP = oldLookup
+		routerExtraLookupIP = oldExtra
+	}()
+
+	client := &http.Client{
+		Transport: newRouterTransport(true),
+		Timeout:   20 * time.Second,
+	}
+	resp, err := client.Get(fmt.Sprintf("https://%s:%d/", host, port))
+	if err != nil {
+		t.Fatalf("запрос не прошёл через резервный резолв: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Errorf("тело = %q, want ok", body)
+	}
+	if extraCalls == 0 {
+		t.Errorf("резервный резолв не вызывался")
+	}
+}
+
+// TestGetRouterInfoErrorReason: ошибка RCI должна содержать HTTP-статус и
+// тело ответа — она попадает в причину недоступности роутера в статусе.
+func TestGetRouterInfoErrorReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "rci broken")
+	}))
+	defer srv.Close()
+
+	s := &Server{}
+	_, _, err := s.getRouterInfo(srv.Client(), srv.URL)
+	if err == nil {
+		t.Fatal("ожидали ошибку RCI")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") || !strings.Contains(err.Error(), "rci broken") {
+		t.Errorf("ошибка = %q, хотели HTTP 500 и тело ответа", err.Error())
+	}
+}
+
+// TestCheckRouterHTTPAvailabilityReason: при недоступном роутере без
+// учётных данных возвращается непустая реальная причина.
+func TestCheckRouterHTTPAvailabilityReason(t *testing.T) {
+	ok, reason := checkRouterHTTPAvailability("127.0.0.1:1")
+	if ok {
+		t.Fatal("127.0.0.1:1 не должен быть доступен")
+	}
+	if strings.TrimSpace(reason) == "" {
+		t.Error("пустая причина недоступности")
 	}
 }

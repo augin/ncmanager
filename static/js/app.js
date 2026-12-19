@@ -34,8 +34,28 @@ function getRouterCache() {
 
 function setRouterCache(peerId, data) {
 	const cache = getRouterCache();
-	cache[peerId] = { available: data.available, model: data.model || '', version: data.version || '', ts: Date.now() };
+	cache[peerId] = { available: data.available, model: data.model || '', version: data.version || '', error: data.error || '', ts: Date.now() };
 	sessionStorage.setItem(ROUTER_CACHE_KEY, JSON.stringify(cache));
+}
+
+// routerUnavailableTitle — человекочитаемый статус с реальной причиной
+// недоступности (ошибка авторизации, RCI, сети) вместо общего «недоступен».
+function routerUnavailableTitle(errorText) {
+	const reason = (errorText || '').trim();
+	return reason ? ('Роутер недоступен: ' + reason) : 'Роутер недоступен';
+}
+
+// applyRouterStatusText обновляет строку статуса в раскрытой карточке пира.
+function applyRouterStatusText(peerId, data) {
+	const el = document.getElementById('routerStatus-' + peerId);
+	if (!el) return;
+	if (data.available) {
+		el.textContent = `Модель: ${data.model || '—'} | Версия: ${data.version || '—'}`;
+		el.style.color = '#059669';
+	} else {
+		el.textContent = routerUnavailableTitle(data.error);
+		el.style.color = '#ef4444';
+	}
 }
 
 function applyCachedRouterStatus() {
@@ -51,7 +71,7 @@ function applyCachedRouterStatus() {
 			led.title = entry.model ? ('Модель: ' + entry.model + ' | Версия: ' + entry.version) : 'Роутер доступен';
 		} else {
 			led.className = 'led led-gray';
-			led.title = 'Роутер недоступен';
+			led.title = routerUnavailableTitle(entry.error);
 		}
 	}
 }
@@ -627,7 +647,7 @@ function updateRouterLed(peerId, routerDomain) {
 		led.title = 'Домен роутера не настроен';
 		return;
 	}
-	xhr('GET', '/peers/router-check/' + encodeURIComponent(peerId), null, { timeout: 5000 })
+	xhr('GET', '/peers/router-check/' + encodeURIComponent(peerId), null, { timeout: routerCheckTimeout })
 		.then(res => {
 			if (res.ok) {
 				const data = res.json();
@@ -636,16 +656,17 @@ function updateRouterLed(peerId, routerDomain) {
 					led.title = data.model ? ('Модель: ' + data.model + ' | Версия: ' + data.version) : 'Роутер доступен';
 				} else {
 					led.className = 'led led-gray';
-					led.title = 'Роутер недоступен';
+					led.title = routerUnavailableTitle(data.error);
 				}
+				applyRouterStatusText(peerId, data);
 			} else {
 				led.className = 'led led-gray';
-				led.title = 'Проверка невозможна';
+				led.title = 'Проверка невозможна: HTTP ' + res.status;
 			}
 		})
-		.catch(() => {
+		.catch((e) => {
 			led.className = 'led led-gray';
-			led.title = 'Ошибка проверки';
+			led.title = 'Ошибка проверки: ' + ((e && e.message) || 'неизвестная ошибка');
 		});
 }
 
@@ -681,21 +702,22 @@ function checkAllRouters() {
 					const res = await xhr('GET', '/peers/router-check/' + encodeURIComponent(peerId), null, { timeout: routerCheckTimeout });
 					if (res.ok) {
 						const data = res.json();
-						pendingUpdates[peerId] = { available: data.available, model: data.model || '', version: data.version || '', ts: now };
+						pendingUpdates[peerId] = { available: data.available, model: data.model || '', version: data.version || '', error: data.error || '', ts: now };
 						if (data.available) {
 							led.className = 'led led-green';
 							led.title = data.model ? ('Модель: ' + data.model + ' | Версия: ' + data.version) : 'Роутер доступен';
 						} else {
 							led.className = 'led led-gray';
-							led.title = 'Роутер недоступен';
+							led.title = routerUnavailableTitle(data.error);
 						}
+						applyRouterStatusText(peerId, data);
 					} else {
 						led.className = 'led led-gray';
-						led.title = 'Проверка невозможна';
+						led.title = 'Проверка невозможна: HTTP ' + res.status;
 					}
 				} catch (e) {
 					led.className = 'led led-gray';
-					led.title = 'Ошибка проверки';
+					led.title = 'Ошибка проверки: ' + ((e && e.message) || 'неизвестная ошибка');
 				}
 			}
 		})());
