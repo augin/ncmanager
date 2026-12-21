@@ -154,6 +154,7 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	force := r.URL.Query().Get("force") == "1"
 	routerCacheMu.RLock()
 	entry, ok := routerCache[peerID]
 	routerCacheMu.RUnlock()
@@ -161,7 +162,7 @@ func (s *Server) checkPeerRouter(w http.ResponseWriter, r *http.Request) {
 	if ok && !entry.available {
 		ttl = routerCacheTTLUnavailable
 	}
-	if ok && time.Since(entry.ts) < ttl {
+	if !force && ok && time.Since(entry.ts) < ttl {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"available": entry.available,

@@ -515,7 +515,7 @@ function renderPeers(peers) {
 		const canToggle = !!(p.routerDomain && p.routerLogin && p.routerPassword);
 		const vpnActive = !!(p.vpnActive && p.routerIfName);
 		html += `<tr class="${rowClass}" data-peer-id="${p.id}">
-			<td style="width:20px;padding:8px 4px">${canToggle ? `<span class="led led-gray" id="router-led-${p.id}" title="Проверка доступности роутера..."></span>` : ''}</td>
+			<td style="width:20px;padding:8px 4px">${canToggle ? `<span class="led led-gray" id="router-led-${p.id}" onclick="recheckRouter('${p.id}', event)" style="cursor:pointer" title="Проверка доступности роутера..."></span>` : ''}</td>
 			<td><span class="peer-name-toggle" onclick="togglePeerDetails('${p.id}', event)" style="cursor:pointer;color:#38bdf8">${escapeHtml(p.name)}</span></td>
 			<td><code>${escapeHtml(p.allowedIPs)}</code></td>
 			<td><span class="created-at-editable" ondblclick="editCreatedAt('${p.id}', this)" title="Двойной клик для редактирования">${created}</span></td>
@@ -636,6 +636,40 @@ function updatePeerStats(peers) {
 		countEl.textContent = total + ' всего/ ';
 		unpaidEl.textContent = unpaid + ' неоплачено';
 		unpaidEl.classList.toggle('peer-meta-unpaid', unpaid > 0);
+	}
+}
+
+// recheckRouter — клик по LED: принудительно перепроверяет роутер,
+// минуя серверный кэш (force=1) и кэш sessionStorage.
+async function recheckRouter(peerId, ev) {
+	if (ev) ev.stopPropagation();
+	const led = document.getElementById('router-led-' + peerId);
+	if (!led || led.dataset.checking === '1') return;
+	led.dataset.checking = '1';
+	led.className = 'led led-amber';
+	led.title = 'Проверка доступности роутера...';
+	try {
+		const res = await xhr('GET', '/peers/router-check/' + encodeURIComponent(peerId) + '?force=1', null, { timeout: routerCheckTimeout });
+		if (!res.ok) {
+			led.className = 'led led-gray';
+			led.title = 'Проверка невозможна: HTTP ' + res.status;
+			return;
+		}
+		const data = res.json();
+		if (data.available) {
+			led.className = 'led led-green';
+			led.title = data.model ? ('Модель: ' + data.model + ' | Версия: ' + data.version) : 'Роутер доступен';
+		} else {
+			led.className = 'led led-gray';
+			led.title = routerUnavailableTitle(data.error);
+		}
+		applyRouterStatusText(peerId, data);
+		setRouterCache(peerId, data);
+	} catch (e) {
+		led.className = 'led led-gray';
+		led.title = 'Ошибка проверки: ' + ((e && e.message) || 'неизвестная ошибка');
+	} finally {
+		delete led.dataset.checking;
 	}
 }
 
