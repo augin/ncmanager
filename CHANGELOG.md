@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.23.0
+- **feat**: проверка обновлений Amnezia WireGuard: последние теги `amneziawg-tools` и `amneziawg-linux-kernel-module` узнаются через `git ls-remote --tags --refs` (без лимитов GitHub API), кэшируются на 6 часов (`data/amnezia-upstream.json`) и обновляются в фоне; установленные теги запоминаются в `data/amnezia-tools.tag` / `data/amnezia-module.tag` (fallback — `awg -v` и `modinfo`)
+- **feat**: в разделе Amnezia WireGuard показываются версии tools и модуля, при доступном обновлении — строка «доступно обновление» и кнопка «Обновить Amnezia WG»
+- **fix**: установка/обновление клонирует точные последние теги апстрима (а не master) и корректно пересобирает модуль DKMS (снятие прежней сборки, `--force`, перезагрузка модуля)
+
 ## v1.22.5
 - **feat**: клик по LED роутера принудительно перепроверяет доступность (запрос `router-check?force=1` в обход серверного кэша), во время проверки LED жёлтый, обновляются статус/тултип/кэш
 

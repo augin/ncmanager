@@ -3039,14 +3039,48 @@ async function loadAmneziaStatus() {
       const data = await res.json();
       const statusEl = document.getElementById('amneziaStatus');
       const btn = document.getElementById('amneziaInstallBtn');
+      const updateBtn = document.getElementById('amneziaUpdateBtn');
+      const running = (data.installStatus || '').trim() === 'running';
+
       if (data.installed) {
-        if (statusEl) statusEl.textContent = '✅ Amnezia WG установлен' + (data.version ? ' (' + data.version + ')' : '');
+        const parts = [];
+        if (data.toolsVersion) parts.push('tools ' + data.toolsVersion);
+        if (data.moduleVersion) parts.push('модуль ' + data.moduleVersion);
+        let text = '✅ Amnezia WG установлен';
+        if (parts.length) text += ' (' + parts.join(', ') + ')';
+        else if (data.version) text += ' (' + data.version + ')';
+        const avail = [];
+        if (data.toolsUpdateAvailable && data.latestToolsVersion) avail.push('tools ' + data.latestToolsVersion);
+        if (data.moduleUpdateAvailable && data.latestModuleVersion) avail.push('модуль ' + data.latestModuleVersion);
+        if (data.updateAvailable) text += ' — доступно обновление' + (avail.length ? ': ' + avail.join(', ') : '');
+        if (statusEl) {
+          statusEl.textContent = text;
+          statusEl.title = data.updateError ? ('Не удалось проверить обновления: ' + data.updateError) : '';
+        }
         if (btn) btn.style.display = 'none';
+        if (updateBtn) {
+          updateBtn.style.display = (!running && data.updateAvailable) ? 'inline-block' : 'none';
+          updateBtn.title = avail.length ? ('Обновить до ' + avail.join(', ')) : 'Доступно обновление Amnezia WG';
+        }
       } else {
-        if (statusEl) statusEl.textContent = '❌ Amnezia WG не установлен';
-        if (btn) btn.style.display = 'inline-block';
+        if (statusEl) {
+          statusEl.textContent = '❌ Amnezia WG не установлен';
+          statusEl.title = '';
+        }
+        if (btn) btn.style.display = running ? 'none' : 'inline-block';
+        if (updateBtn) updateBtn.style.display = 'none';
       }
-      if (data.installStatus === 'running') {
+      if (!running) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Установить Amnezia WG';
+        }
+        if (updateBtn) {
+          updateBtn.disabled = false;
+          updateBtn.textContent = 'Обновить Amnezia WG';
+        }
+      }
+      if (running) {
         showAmneziaModal();
       }
       const logEl = document.getElementById('amneziaInstallLog');
@@ -3068,6 +3102,15 @@ async function loadAmneziaStatus() {
       }
       if (data.installStatus === 'running') {
         setTimeout(loadAmneziaStatus, 4000);
+      }
+      // Первая проверка тегов апстрима идёт в фоне (git ls-remote):
+      // переспрашиваем статус, пока она не завершится.
+      if (data.installed && data.updateCheckPending) {
+        if (window._amneziaUpdatePoll) clearTimeout(window._amneziaUpdatePoll);
+        window._amneziaUpdatePoll = setTimeout(() => {
+          window._amneziaUpdatePoll = null;
+          loadAmneziaStatus();
+        }, 3000);
       }
     }
   } catch (e) {
@@ -3800,34 +3843,36 @@ async function saveAwgConfig() {
   }
 }
 
-async function installAmnezia() {
-  const btn = document.getElementById('amneziaInstallBtn');
+async function installAmnezia(update) {
+  const btn = document.getElementById(update ? 'amneziaUpdateBtn' : 'amneziaInstallBtn');
+  const label = update ? 'Обновить Amnezia WG' : 'Установить Amnezia WG';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = 'Установка...';
+    btn.textContent = update ? 'Обновление...' : 'Установка...';
   }
+  const titleEl = document.getElementById('amneziaInstallTitle');
+  if (titleEl) titleEl.textContent = update ? 'Обновление Amnezia WG' : 'Установка Amnezia WG';
   showAmneziaModal();
   const logEl = document.getElementById('amneziaInstallLog');
   const statusEl = document.getElementById('amneziaInstallStatus');
   if (logEl) logEl.value = '';
-  if (statusEl) statusEl.textContent = '⏳ Установка...';
+  if (statusEl) statusEl.textContent = update ? '⏳ Обновление...' : '⏳ Установка...';
   try {
     const res = await xhr('POST', '/amnezia/install');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.status === 'started') {
-        if (window._amneziaPoll) clearInterval(window._amneziaPoll);
-        const poll = setInterval(async () => {
-          await loadAmneziaStatus();
-        }, 1500);
-        window._amneziaPoll = poll;
-      }
+    if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+    const data = await res.json();
+    if (data.status === 'started') {
+      if (window._amneziaPoll) clearInterval(window._amneziaPoll);
+      const poll = setInterval(async () => {
+        await loadAmneziaStatus();
+      }, 1500);
+      window._amneziaPoll = poll;
     }
   } catch (e) {
-    alert('Ошибка установки: ' + e.message);
+    alert((update ? 'Ошибка обновления: ' : 'Ошибка установки: ') + e.message);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = 'Установить Amnezia WG';
+      btn.textContent = label;
     }
     if (statusEl) statusEl.textContent = '❌ Ошибка: ' + e.message;
   }

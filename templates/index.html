@@ -205,12 +205,13 @@
       <div class="form-section">
         <h3>Amnezia WireGuard</h3>
         <p id="amneziaStatus" class="card-subtitle">Проверка...</p>
-        <button id="amneziaInstallBtn" onclick="installAmnezia()" class="btn btn-primary" style="display:none">Установить Amnezia WG</button>
+        <button id="amneziaInstallBtn" onclick="installAmnezia(false)" class="btn btn-primary" style="display:none">Установить Amnezia WG</button>
+        <button id="amneziaUpdateBtn" onclick="installAmnezia(true)" class="btn btn-primary" style="display:none;margin-left:8px">Обновить Amnezia WG</button>
 
         <div class="modal" id="amneziaInstallModal">
           <div class="modal-content max-w-lg">
             <div class="modal-header">
-              <h3>Установка Amnezia WG</h3>
+              <h3 id="amneziaInstallTitle">Установка Amnezia WG</h3>
               <button class="modal-close" onclick="closeAmneziaModal()">✕</button>
             </div>
             <div class="modal-body">

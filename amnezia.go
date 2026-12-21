@@ -147,15 +147,45 @@ func (s *Server) getAmneziaStatus(w http.ResponseWriter, r *http.Request) {
 	_, err := exec.LookPath("awg")
 	installed := err == nil
 	version := ""
+	toolsVersion := ""
 	if installed {
 		out, _ := execWithTimeout(5*time.Second, "awg", "-v")
 		v := strings.TrimSpace(string(out))
 		if v != "" {
 			version = v
+			toolsVersion = amneziaInstalledToolsVersion(v)
 			installed = true
 		} else {
 			installed = false
 		}
+	}
+
+	moduleVersion := ""
+	latestTools := ""
+	latestModule := ""
+	updateErr := ""
+	toolsUpdate := false
+	moduleUpdate := false
+	updateAvailable := false
+	updateCheckPending := false
+	if installed {
+		moduleVersion = amneziaInstalledModuleVersion()
+
+		// Установленные теги: из файлов-меток (ставятся при установке),
+		// иначе — версии из бинарника/модуля.
+		installedToolsRef := readAmneziaTagFile(amneziaToolsTagFile)
+		if installedToolsRef == "" {
+			installedToolsRef = toolsVersion
+		}
+		installedModuleRef := readAmneziaTagFile(amneziaModuleTagFile)
+		if installedModuleRef == "" {
+			installedModuleRef = moduleVersion
+		}
+
+		latestModule, latestTools, updateErr, updateCheckPending = amneziaUpstreamGet()
+		toolsUpdate = amneziaUpdateAvailable(installedToolsRef, latestTools)
+		moduleUpdate = amneziaUpdateAvailable(installedModuleRef, latestModule)
+		updateAvailable = toolsUpdate || moduleUpdate
 	}
 
 	status := "idle"
@@ -170,10 +200,19 @@ func (s *Server) getAmneziaStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"installed":      installed,
-		"installStatus":  status,
-		"installLogTail": logText,
-		"version":        version,
+		"installed":             installed,
+		"installStatus":         status,
+		"installLogTail":        logText,
+		"version":               version,
+		"toolsVersion":          toolsVersion,
+		"moduleVersion":         moduleVersion,
+		"latestToolsVersion":    latestTools,
+		"latestModuleVersion":   latestModule,
+		"toolsUpdateAvailable":  toolsUpdate,
+		"moduleUpdateAvailable": moduleUpdate,
+		"updateAvailable":       updateAvailable,
+		"updateCheckPending":    updateCheckPending,
+		"updateError":           updateErr,
 	})
 }
 
@@ -184,8 +223,19 @@ func (s *Server) installAmnezia(w http.ResponseWriter, r *http.Request) {
 	os.WriteFile(filepath.Join(logDir, "amnezia-install.status"), []byte("running"), 0644)
 	os.WriteFile(filepath.Join(logDir, "amnezia-install.log"), []byte(""), 0644)
 	go func() {
+		modTag, toolsTag := amneziaResolveInstallTags()
 		script := `set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+
+clone_repo() {
+  local url="$1" dest="$2" tag="$3"
+  if [ -n "$tag" ]; then
+    git -c advice.detachedHead=false clone --depth 1 --branch "$tag" "$url" "$dest"
+  else
+    git clone --depth 1 "$url" "$dest"
+  fi
+}
+echo "Tags: module=${AWG_MOD_TAG:-<master>}, tools=${AWG_TOOLS_TAG:-<master>}"
 
 echo "Updating apt..."
 apt-get update -q 2>&1 || true
@@ -211,16 +261,21 @@ fi
 echo "Building amneziawg kernel module..."
 tmp_mod="/tmp/amneziawg-linux-kernel-module"
 rm -rf "$tmp_mod"
-git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git "$tmp_mod" 2>&1 || {
+clone_repo https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git "$tmp_mod" "${AWG_MOD_TAG:-}" 2>&1 || {
   echo "Failed to clone kernel module"; exit 1
 }
 (
   cd "$tmp_mod/src" || exit 1
+  mod_ver=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' dkms.conf 2>/dev/null | head -n1)
+  [ -n "$mod_ver" ] || mod_ver="1.0.0"
+  # Обновление: убираем прежнюю сборку DKMS, чтобы не переиспользовать
+  # старые объекты и версию модуля.
+  dkms remove -m amneziawg -v "$mod_ver" --all 2>/dev/null || true
+  rm -rf "/usr/src/amneziawg-$mod_ver"
   make dkms-install 2>&1 || exit 1
-  mod_ver=$(grep -oP 'version\s*"\K[^"]+' dkms.conf 2>/dev/null || echo "1.0.0")
   dkms add -m amneziawg -v "$mod_ver" 2>/dev/null || true
-  dkms build -m amneziawg -v "$mod_ver" 2>&1 || exit 1
-  dkms install -m amneziawg -v "$mod_ver" 2>&1 || exit 1
+  dkms build -m amneziawg -v "$mod_ver" --force 2>&1 || exit 1
+  dkms install -m amneziawg -v "$mod_ver" --force 2>&1 || exit 1
 ) || {
   echo "Failed to build kernel module"; exit 1
 }
@@ -229,7 +284,7 @@ rm -rf "$tmp_mod"
 echo "Building amneziawg-tools..."
 tmp_tools="/tmp/amneziawg-tools"
 rm -rf "$tmp_tools"
-git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git "$tmp_tools" 2>&1 || {
+clone_repo https://github.com/amnezia-vpn/amneziawg-tools.git "$tmp_tools" "${AWG_TOOLS_TAG:-}" 2>&1 || {
   echo "Failed to clone tools"; exit 1
 }
 (
@@ -241,6 +296,7 @@ git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git "$tmp_too
 rm -rf "$tmp_tools"
 
 echo "Loading module..."
+modprobe -r amneziawg 2>/dev/null || true
 modprobe amneziawg 2>/dev/null || true
 
 echo "Enabling IP forwarding..."
@@ -251,6 +307,7 @@ grep -q "^net.ipv4.ip_forward=1" /etc/sysctl.conf || \
 echo "Done"
 `
 		cmd := exec.Command("bash", "-c", script+" 2>&1")
+		cmd.Env = append(os.Environ(), "AWG_MOD_TAG="+modTag, "AWG_TOOLS_TAG="+toolsTag)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			log.Printf("amnezia install: stdout pipe error: %v", err)
@@ -274,6 +331,8 @@ echo "Done"
 			os.WriteFile(filepath.Join(logDir, "amnezia-install.log"), []byte(logBuf.String()), 0644)
 			os.WriteFile(filepath.Join(logDir, "amnezia-install.status"), []byte("failed"), 0644)
 		} else {
+			writeAmneziaTagFile(amneziaModuleTagFile, modTag)
+			writeAmneziaTagFile(amneziaToolsTagFile, toolsTag)
 			os.WriteFile(filepath.Join(logDir, "amnezia-install.status"), []byte("completed"), 0644)
 		}
 	}()
